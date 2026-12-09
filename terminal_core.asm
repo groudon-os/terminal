@@ -3846,7 +3846,7 @@ init_tab:
             r_s4 := a4
             t0 := r_s0
             a0 := t0
-            invoke vt.vt_init
+            invoke vt.init
             t0 := r_s0
             t0 += 344
             mem64[stack + frame.e0] = t0
@@ -7831,7 +7831,7 @@ reset_tab:
             r_s3 := t0
             t0 := r_s0
             a0 := t0
-            invoke vt.vt_reset
+            invoke vt.reset
             t0 := r_s0
             t0 += 392
             mem64[stack + frame.e0] = t0
@@ -8022,7 +8022,7 @@ apply_sgr:
             a1 := t0
             addr_stack @t0, frame.l3
             a2 := t0
-            invoke vt.vt_sgr_next
+            invoke vt.sgr_next
             r_s4 := r0
             mem64[stack + frame.l5] = r1
             t0 = mem64[stack + frame.l5]
@@ -11722,7 +11722,7 @@ feed_bytes_to_tab:
             a2 := t0
             addr_stack @t0, frame.l8
             a3 := t0
-            invoke vt.vt_next
+            invoke vt.next
             t0 := r0
             mem64[stack + frame.l12] = t0
             t0 = mem64[stack + frame.l12]
@@ -11760,7 +11760,7 @@ feed_bytes_to_tab:
             if t0 ~= t1 then
             t0 = mem64[stack + frame.l14]
             a0 := t0
-            invoke vt.vt_dec_special_cp
+            invoke vt.dec_special_char
             t0 := r0
             mem64[stack + frame.l14] = t0
             end
@@ -28534,7 +28534,7 @@ paint_header:
             a3 := t0
             t0 = mem64[stack + frame.l5]
             a4 := t0
-            invoke blit.blit_set_clip
+            invoke blit.set_clip
             addr_stack @t0, frame.l40
             mem64[stack + frame.e0] = t0
             t0 = 2
@@ -28618,7 +28618,7 @@ paint_header:
             t0 += 2288
             t0 = smem32[t0]
             a4 := t0
-            invoke blit.blit_set_clip
+            invoke blit.set_clip
             end
             end
         .ret:
@@ -30280,7 +30280,7 @@ paint_tab_bar:
             t0 += t1
             t0 = sext32(t0)
             a4 := t0
-            invoke blit.blit_set_clip
+            invoke blit.set_clip
             t0 = mem64[stack + frame.l31]
             if t0 ~= 0 then
             addr_stack @t0, frame.l47
@@ -30386,7 +30386,7 @@ paint_tab_bar:
             t0 += 2288
             t0 = smem32[t0]
             a4 := t0
-            invoke blit.blit_set_clip
+            invoke blit.set_clip
             end
             t0 := r_s2
             t0 += 1
@@ -30882,7 +30882,7 @@ paint_search_bar:
             t0 += t1
             t0 = sext32(t0)
             a4 := t0
-            invoke blit.blit_set_clip
+            invoke blit.set_clip
             addr_stack @t0, frame.l28
             mem64[stack + frame.e0] = t0
             t0 = 0
@@ -31185,7 +31185,7 @@ paint_search_bar:
             t0 += 2288
             t0 = smem32[t0]
             a4 := t0
-            invoke blit.blit_set_clip
+            invoke blit.set_clip
             t0 := r_s1
             t0 += 2508
             t0 = mem32[t0]
@@ -36280,7 +36280,7 @@ paint_closed_menu:
             t0 += t1
             t0 = sext32(t0)
             a4 := t0
-            invoke blit.blit_set_clip
+            invoke blit.set_clip
             t0 = mem64[stack + frame.l1]
             a0 := t0
             t0 = mem64[stack + frame.l2]
@@ -36326,7 +36326,7 @@ paint_closed_menu:
             t0 += 2288
             t0 = smem32[t0]
             a4 := t0
-            invoke blit.blit_set_clip
+            invoke blit.set_clip
             t0 := r_s0
             t0 += 1
             t0:32 := t0:32
@@ -39892,7 +39892,7 @@ paint_unsafe_paste_dialog:
             a1 = mem64[stack + frame.e1]
             a2 = mem64[stack + frame.e2]
             a3 = mem64[stack + frame.e3]
-            invoke blit.blit_set_clip
+            invoke blit.set_clip
             t0 = 0
             r_s0 := t0
             .L533:
@@ -40215,7 +40215,7 @@ paint_unsafe_paste_dialog:
             t0 += 2288
             t0 = smem32[t0]
             a4 := t0
-            invoke blit.blit_set_clip
+            invoke blit.set_clip
             t0 := r_s1
             t0 += 2300
             t0 = mem32[t0]

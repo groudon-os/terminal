@@ -967,7 +967,7 @@ _gfx_vec_render:
     end
 
     function init_tab(st: *State, tab: *TabState, buf_id: u32, is_shell: u32, tab_num: u32)
-        vt.vt_init(&tab.parser)
+        vt.init(&tab.parser)
         tab.buf_id = buf_id
         tab.is_shell = is_shell
         tab.zoom_pct = st.default_zoom_pct
@@ -1574,7 +1574,7 @@ _gfx_vec_render:
         if tab_idx >= st.tab_count then return end
         local tab: *TabState = &st.tabs[tab_idx]
         local is_active: bool = (tab_idx == st.active_tab)
-        vt.vt_reset(&tab.parser)
+        vt.reset(&tab.parser)
         tab.cur_fg = COLOR_DEFAULT
         tab.cur_bg = COLOR_DEFAULT
         tab.cur_attr = 0
@@ -1610,7 +1610,7 @@ _gfx_vec_render:
         local cur: u32 = 0
         local op: vt.VtSgrOp
         while true do
-            local next_cur: u32, ok: bool = vt.vt_sgr_next(ev, cur, &op)
+            local next_cur: u32, ok: bool = vt.sgr_next(ev, cur, &op)
             if not ok then break end
             cur = next_cur
 
@@ -2070,7 +2070,7 @@ _gfx_vec_render:
         while pos < len do
             local ptr: *const u8 = ((data as u64) + pos) as *const u8
             local rem: usize = (len - pos) as usize
-            local n: usize = vt.vt_next(&tab.parser, ptr, rem, &ev)
+            local n: usize = vt.next(&tab.parser, ptr, rem, &ev)
             pos += n as u64
 
             local kind: u8 = ev.kind
@@ -2079,7 +2079,7 @@ _gfx_vec_render:
             elseif kind == (vt.VT_EV_PRINT as u8) then
                 local cp: u32 = ev.cp_or_len
                 if tab.g0_dec_special ~= 0 then
-                    cp = vt.vt_dec_special_cp(cp)
+                    cp = vt.dec_special_char(cp)
                 end
                 if tab.wrap_pending ~= 0 then
                     tab.cursor_x = 0
@@ -4357,7 +4357,7 @@ _gfx_vec_render:
                 if ideal_x + tw > right_limit then ideal_x = right_limit - tw end
                 if ideal_x < min_x then ideal_x = min_x end
 
-                blit.blit_set_clip(surf_dst, min_x, 0, right_limit, hh)
+                blit.set_clip(surf_dst, min_x, 0, right_limit, hh)
                 local ls_t: LabelSpec
                 ls_t.face = font.FACE_SANS_SEMIBOLD as u32
                 ls_t.ppem_q6 = ppem_t
@@ -4368,7 +4368,7 @@ _gfx_vec_render:
                 ls_t.fg = scm.hb_fg
                 ls_t.align = 0
                 draw_label(surf_dst, res, &ls_t, &st.title[0], st.title_len as u64)
-                blit.blit_set_clip(surf_dst, 0, 0, nw, st.native_h)
+                blit.set_clip(surf_dst, 0, 0, nw, st.native_h)
             end
         end
     end
@@ -4568,7 +4568,7 @@ _gfx_vec_render:
             local lbl_x: i32 = tx + _gfx_scale_q16(28, sc)
             local lbl_w: i32 = tw - _gfx_scale_q16(34, sc)
             if lbl_w > 8 then
-                blit.blit_set_clip(surf_dst, lbl_x, card_y, lbl_x + lbl_w, card_y + card_h)
+                blit.set_clip(surf_dst, lbl_x, card_y, lbl_x + lbl_w, card_y + card_h)
                 local ls_tab: LabelSpec
                 if is_act then ls_tab.face = font.FACE_SANS_SEMIBOLD as u32 else ls_tab.face = font.FACE_SANS_REGULAR as u32 end
                 ls_tab.ppem_q6 = ((12 * sc) + 512) >> 10
@@ -4579,7 +4579,7 @@ _gfx_vec_render:
                 if is_act then ls_tab.fg = scm.hb_fg else ls_tab.fg = scm.hb_fg_dim end
                 ls_tab.align = 0
                 draw_label(surf_dst, res, &ls_tab, &lbl_buf[0], lbl_len as u64)
-                blit.blit_set_clip(surf_dst, 0, 0, nw, st.native_h)
+                blit.set_clip(surf_dst, 0, 0, nw, st.native_h)
             end
 
             i += 1
@@ -4651,7 +4651,7 @@ _gfx_vec_render:
         local right_reserve: i32 = _gfx_scale_q16(76, sc)
         local in_tw: i32 = in_w - _gfx_scale_q16(26, sc) - right_reserve
         if in_tw < 20 then in_tw = 20 end
-        blit.blit_set_clip(surf_dst, in_tx, in_y, in_tx + in_tw, in_y + in_h)
+        blit.set_clip(surf_dst, in_tx, in_y, in_tx + in_tw, in_y + in_h)
         local ls_in: LabelSpec
         ls_in.face = font.FACE_SANS_REGULAR as u32
         ls_in.ppem_q6 = in_ppem
@@ -4692,7 +4692,7 @@ _gfx_vec_render:
             if caret_h < 4 then caret_h = in_h end
             blit.fill_rect(surf_dst, caret_x, in_y + caret_pad, caret_w, caret_h, accent500)
         end
-        blit.blit_set_clip(surf_dst, 0, 0, nw, st.native_h)
+        blit.set_clip(surf_dst, 0, 0, nw, st.native_h)
 
         // Match count badge ("1/4", "0/0") + trailing Clear icon inside field
         if st.search_len > 0 then
@@ -5444,9 +5444,9 @@ _gfx_vec_render:
             ls.h = row_h
             if hov then ls.fg = 0xFFFFFFFF else ls.fg = scm.pop_fg end
             ls.align = 0
-            blit.blit_set_clip(surf_dst, ls.x, ry, ls.x + ls.w, ry + row_h)
+            blit.set_clip(surf_dst, ls.x, ry, ls.x + ls.w, ry + row_h)
             draw_label(surf_dst, res, &ls, &st.closed_tabs[i].title[0], st.closed_tabs[i].title_len as u64)
-            blit.blit_set_clip(surf_dst, 0, 0, st.native_w, st.native_h)
+            blit.set_clip(surf_dst, 0, 0, st.native_w, st.native_h)
             i += 1
         end
     end
@@ -5974,7 +5974,7 @@ _gfx_vec_render:
         ls_p.fg = scm.pop_fg
         ls_p.align = 0
 
-        blit.blit_set_clip(surf_dst, col_x + p_pad, well_y + _gfx_scale_q16(4, sc), col_x + col_w - p_pad, well_y + well_h - _gfx_scale_q16(4, sc))
+        blit.set_clip(surf_dst, col_x + p_pad, well_y + _gfx_scale_q16(4, sc), col_x + col_w - p_pad, well_y + well_h - _gfx_scale_q16(4, sc))
         local p_off: u32 = 0
         while p_off < st.paste_pending_len and (st.paste_pending_buf[p_off] == (' ' as u8) or st.paste_pending_buf[p_off] == 9 or st.paste_pending_buf[p_off] == 10 or st.paste_pending_buf[p_off] == 13) do
             p_off += 1
@@ -5996,7 +5996,7 @@ _gfx_vec_render:
             end
             lidx += 1
         end
-        blit.blit_set_clip(surf_dst, 0, 0, st.native_w, st.native_h)
+        blit.set_clip(surf_dst, 0, 0, st.native_w, st.native_h)
 
         // Checkbox: [v] Show paste protection warnings
         local accent500: u32 = _gfx_accent_shade(st.accent, color.SHADE_500 as u32)

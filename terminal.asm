@@ -577,7 +577,7 @@ region text, exec, align=16
                 a3:32 = mem32[t0 + RuntimeState.native_h]
                 a4 := a2
                 addr_stack @a0, frame.surf
-                invoke blit.blit_surface_init
+                invoke blit.surface_init
 
                 addr @a0, term_state
                 addr_stack @a1, frame.surf
