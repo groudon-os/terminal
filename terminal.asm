@@ -38,12 +38,15 @@ export _start
 // Constants & Runtime State Layout
 // ============================================================================
 
-HANDLE_SHELL_IO    = (1 << 16) | 7
-KEY_WINDOW         = 1
-KEY_SHELL          = 2
-FONT_CACHE_BYTES   = 262144                 // >= font.MIN_CACHE_BYTES (192,512 B)
-VEC_SCRATCH_BYTES  = 131072                 // 128 KiB GVEC icon rasterizer scratch
-GVP2_MAGIC_LE      = 0x32505647             // "GVP2"
+HANDLE_SHELL_IO     = (1 << 16) | 7
+KEY_WINDOW          = 1
+KEY_SHELL           = 2
+KEY_ZOOM_TIMER      = 3
+KEY_ALT_BADGE_TIMER = 4
+NS_PER_MS           = 1000000
+FONT_CACHE_BYTES    = 262144                // >= font.MIN_CACHE_BYTES (192,512 B)
+VEC_SCRATCH_BYTES   = 131072                // 128 KiB GVEC icon rasterizer scratch
+GVP2_MAGIC_LE       = 0x32505647            // "GVP2"
 
 struct RuntimeState, layout=c
     port_h:        u64                      // +0x00
@@ -68,8 +71,10 @@ struct RuntimeState, layout=c
     has_shell:     u32                      // +0x7C
     should_exit:   u32                      // +0x80
     last_cursor:   u32                      // +0x84
+    zoom_timer_id: u64                      // +0x88
+    alt_timer_id:  u64                      // +0x90
 end
-assert RuntimeState.SIZE == 0x88
+assert RuntimeState.SIZE == 0x98
 assert RuntimeState.ALIGN == 8
 
 // ============================================================================
@@ -114,6 +119,59 @@ region bss, write, nobits, align=16
     key_tx_buf:      reserve u8[64]
     clip_buf:        reserve u8[1024]
     damage_rects:    reserve u8[proto.MAX_DAMAGE_RECTS * proto.DamageRect.SIZE]
+end
+
+// ============================================================================
+// Machine-Checked Routine Contracts
+// ============================================================================
+
+contract free_vmo
+    inputs    abi.arg0, abi.arg1, abi.arg2
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+
+contract flush_frame
+    inputs    none
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+
+contract write_raw_shell
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+
+contract write_shell_bytes
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+
+contract cancel_timer
+    inputs    abi.arg0
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+
+contract arm_timer
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+
+contract commit_staged_paste
+    inputs    none
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
 end
 
 // ============================================================================
@@ -687,6 +745,117 @@ region text, exec, align=16
             ret
         end
 
+    // cancel_timer(timer_key) — cancels pending one-shot Port timer if armed (0% idle CPU)
+    align 4
+    cancel_timer:
+        do
+            let tkey @ abi.s0
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, align 16
+                tkey:32 := a0:32
+                addr @t0, rt
+                a2 = 0
+                if tkey:32 == KEY_ZOOM_TIMER then
+                    a2 = mem64[t0 + RuntimeState.zoom_timer_id]
+                    t1 = 0
+                    mem64[t0 + RuntimeState.zoom_timer_id] = t1
+                elseif tkey:32 == KEY_ALT_BADGE_TIMER then
+                    a2 = mem64[t0 + RuntimeState.alt_timer_id]
+                    t1 = 0
+                    mem64[t0 + RuntimeState.alt_timer_id] = t1
+                end
+                if a2 ~= 0 then
+                    a1 = mem64[t0 + RuntimeState.port_h]
+                    a0 = sc.SYS_PORT_CANCEL
+                    a3 = 0
+                    a4 = 0
+                    a5 = 0
+                    invoke usys.u_syscall5
+                end
+            end
+            ret
+        end
+
+    // arm_timer(timer_key, delay_ms) — cancels any prior instance and arms one-shot SYS_PORT_TIMER
+    align 4
+    arm_timer:
+        do
+            let tkey @ abi.s0, dms @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                tkey:32 := a0:32
+                dms:32 := a1:32
+
+                a0 := tkey
+                invoke cancel_timer
+
+                invoke usys.u_clock_monotonic
+                movi @t0, NS_PER_MS
+                t1 := dms
+                t1 *= t0
+                r0 += t1
+
+                a2 := r0
+                addr @t0, rt
+                a1 = mem64[t0 + RuntimeState.port_h]
+                a0 = sc.SYS_PORT_TIMER
+                a3 := tkey
+                a4 = 0
+                a5 = 0
+                invoke usys.u_syscall5
+                if r1 == err.OK then
+                    addr @t0, rt
+                    if tkey:32 == KEY_ZOOM_TIMER then
+                        mem64[t0 + RuntimeState.zoom_timer_id] = r0
+                    elseif tkey:32 == KEY_ALT_BADGE_TIMER then
+                        mem64[t0 + RuntimeState.alt_timer_id] = r0
+                    end
+                end
+            end
+            ret
+        end
+
+    // commit_staged_paste() — drains sanitized staged paste bytes and writes to shell (honoring bracketed paste)
+    align 4
+    commit_staged_paste:
+        do
+            let plen @ abi.s0, use_bp @ abi.s1
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0
+
+            frame save abi.lr, abi.s0, abi.s1, align 16
+                addr @a0, term_state
+                addr @a1, clip_buf
+                movi @a2, 1024
+                invoke core.take_pending_paste
+                plen := r0
+                if plen ~= 0 then
+                    addr @a0, term_state
+                    invoke core.active_tab_bracketed_paste
+                    use_bp := r0
+                    if use_bp ~= 0 then
+                        addr @a0, str_bp_start
+                        a1 = 6
+                        invoke write_shell_bytes
+                    end
+                    addr @a0, clip_buf
+                    a1 := plen
+                    invoke write_shell_bytes
+                    if use_bp ~= 0 then
+                        addr @a0, str_bp_end
+                        a1 = 6
+                        invoke write_shell_bytes
+                    end
+                end
+                invoke flush_frame
+            end
+            ret
+        end
+
     // dispatch_outcome(action, aux, press_serial)
     align 4
     dispatch_outcome:
@@ -748,6 +917,40 @@ region text, exec, align=16
                         a1 := aux_v
                         invoke write_shell_bytes
                     end
+                elseif act:32 == core.ACTION_ARM_TIMER then
+                    a0 := aux_v
+                    a0 >>= 16
+                    a1 := aux_v
+                    a1 &= 0xFFFF
+                    invoke arm_timer
+                    invoke flush_frame
+                elseif act:32 == core.ACTION_CANCEL_TIMER then
+                    a0 := aux_v
+                    invoke cancel_timer
+                    invoke flush_frame
+                elseif act:32 == core.ACTION_COMMIT_PASTE then
+                    invoke commit_staged_paste
+                elseif act:32 == core.ACTION_COPY_LAST_OUTPUT then
+                    addr @a0, term_state
+                    addr @a1, clip_buf
+                    movi @a2, 1024
+                    invoke core.copy_last_output
+                    if r0 ~= 0 then
+                        a2 := r0
+                        movi @a0, proto.HANDLE_WINDOW
+                        addr @a1, clip_buf
+                        invoke window.clipboard_set
+                    end
+                    invoke flush_frame
+                elseif act:32 == core.ACTION_RECONFIG_ZOOM then
+                    addr @a0, term_state
+                    addr @t0, render_res
+                    a1 = mem64[t0 + core.RenderResources.fonts]
+                    invoke core.recalc_metrics
+                    a0 = KEY_ZOOM_TIMER
+                    a1 = 1500
+                    invoke arm_timer
+                    invoke flush_frame
                 end
             end
             ret
@@ -853,9 +1056,14 @@ region text, exec, align=16
                     end
 
                 elseif kind == proto.EVENT_FOCUS then
-                    addr @a0, term_state
                     a1:32 = mem32[bufp + proto.Header.aux]
+                    kind := a1
+                    addr @a0, term_state
                     invoke core.set_focus
+                    if kind == 0 then
+                        a0 = KEY_ALT_BADGE_TIMER
+                        invoke cancel_timer
+                    end
                     invoke flush_frame
 
                 elseif kind == proto.EVENT_POINTER then
@@ -901,23 +1109,15 @@ region text, exec, align=16
                             t0 := t1
                         end
                         if t0 ~= 0 then
-                            blen := t0
+                            a2 := t0
+                            a1 := bufp
+                            a1 += proto.Header.SIZE
                             addr @a0, term_state
-                            invoke core.active_tab_bracketed_paste
-                            kind := r0
-                            if kind ~= 0 then
-                                addr @a0, str_bp_start
-                                a1 = 6
-                                invoke write_shell_bytes
-                            end
-                            a0 := bufp
-                            a0 += proto.Header.SIZE
-                            a1 := blen
-                            invoke write_shell_bytes
-                            if kind ~= 0 then
-                                addr @a0, str_bp_end
-                                a1 = 6
-                                invoke write_shell_bytes
+                            invoke core.stage_paste
+                            if r0:32 == core.ACTION_COMMIT_PASTE then
+                                invoke commit_staged_paste
+                            elseif r0:32 == core.ACTION_REPAINT then
+                                invoke flush_frame
                             end
                         end
                     end
@@ -938,6 +1138,7 @@ region text, exec, align=16
     align 4
     _start:
         do
+            let ev_cnt @ abi.s0, ev_idx @ abi.s1, ev_key @ abi.s2
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
             let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
@@ -1002,7 +1203,7 @@ region text, exec, align=16
                 invoke core.write_offline_banner
             end
 
-            // 4. Open pure-CSD toplevel Terminal window (720x480 logical)
+            // 4. Open pure-CSD toplevel Terminal window (1024x700 logical, min 600x400)
             addr @a1, open_req
             a0 = 0
             t0 = 0
@@ -1014,13 +1215,13 @@ region text, exec, align=16
             mem32[a1 + proto.OpenRequest.role] = t0:32
             t0 = 6
             mem32[a1 + proto.OpenRequest.corner_radius] = t0:32
-            t0 = 720
+            t0 = 1024
             mem32[a1 + proto.OpenRequest.width] = t0:32
-            t0 = 480
+            t0 = 700
             mem32[a1 + proto.OpenRequest.height] = t0:32
-            t0 = 320
+            t0 = 600
             mem32[a1 + proto.OpenRequest.min_width] = t0:32
-            t0 = 200
+            t0 = 400
             mem32[a1 + proto.OpenRequest.min_height] = t0:32
             t0 = proto.FLAG_RESIZABLE | proto.FLAG_CLOSABLE | proto.FLAG_MAXIMIZABLE | proto.FLAG_PREMUL_ALPHA | proto.FLAG_ROUNDED_CLIP
             mem32[a1 + proto.OpenRequest.surface_flags] = t0:32
@@ -1069,6 +1270,43 @@ region text, exec, align=16
             invoke usys.u_syscall5
             if r1 ~= err.OK then
                 goto .wait_loop
+            end
+
+            // Dispatch any fired one-shot timers (Zoom overlay 1500ms / Alt badges 500ms)
+            ev_cnt := r0
+            ev_idx = 0
+            while ev_idx <u ev_cnt do
+                t0 := ev_idx
+                t0 <<= 6                    // * ipc.PortEvent.SIZE (64)
+                addr @t1, port_evs
+                t0 += t1
+                ev_key = mem64[t0 + ipc.PortEvent.user_key]
+                if ev_key == KEY_ZOOM_TIMER then
+                    addr @t0, rt
+                    t1 = 0
+                    mem64[t0 + RuntimeState.zoom_timer_id] = t1
+                    invoke usys.u_clock_monotonic
+                    a2 := r0
+                    addr @a0, term_state
+                    a1 = KEY_ZOOM_TIMER
+                    invoke core.on_timer
+                    if r0 ~= 0 then
+                        invoke flush_frame
+                    end
+                elseif ev_key == KEY_ALT_BADGE_TIMER then
+                    addr @t0, rt
+                    t1 = 0
+                    mem64[t0 + RuntimeState.alt_timer_id] = t1
+                    invoke usys.u_clock_monotonic
+                    a2 := r0
+                    addr @a0, term_state
+                    a1 = KEY_ALT_BADGE_TIMER
+                    invoke core.on_timer
+                    if r0 ~= 0 then
+                        invoke flush_frame
+                    end
+                end
+                ev_idx += 1
             end
 
             // Drain all queued Porygon window events
