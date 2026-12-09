@@ -1,0 +1,1625 @@
+// user/apps/terminal/terminal_core.hydro — Native Hydro VT500 Terminal Grid, CSD Chrome & Damage Renderer
+// Compiled by: .kyogre-pinned/hydro compile -t portable -I . user/apps/terminal/terminal_core.hydro -o user/apps/terminal/terminal_core.asm
+// Zero duplication: reuses std/tui/vt.asm (VT500/SGR/UTF-8), std/gfx/blit.asm, and user/lib/gfx/*.asm directly.
+
+import "std/tui/vt.asm" as vt
+import "std/gfx/blit.asm" as blit
+import "user/lib/gfx/math.asm" as math
+import "user/lib/gfx/color.asm" as color
+import "user/lib/gfx/surface.asm" as surf
+import "user/lib/gfx/font.asm" as font
+import "user/lib/gfx/vector.asm" as vec
+import "user/lib/rayquaza/protocol.asm" as proto
+import "src/l0_abi/dev_types.asm" as devt
+
+// Zero-overhead 1-instruction tail_invoke bridges to user/lib/gfx/*.asm
+extern "asm" function _gfx_scale_q16(val: i32, sc: u32): i32
+extern "asm" function _gfx_scale_min1(val: i32, sc: u32): i32
+extern "asm" function _gfx_div_u64(num: u64, den: u64): u64
+extern "asm" function _gfx_accent_shade(accent_id: u32, shade_idx: u32): u32
+extern "asm" function _gfx_draw_rounded(s: *blit.BlitSurface, spec: *surf.RoundedBoxSpec)
+extern "asm" function _gfx_draw_bordered(s: *blit.BlitSurface, spec: *surf.RoundedBoxSpec)
+extern "asm" function _gfx_line_metrics(svc: *font.Service, face: u32, ppem_q6: u32, out_m: *font.LineMetrics): u64
+extern "asm" function _gfx_measure_text(svc: *font.Service, params: *font.DrawParams, ptr: *const u8, len: u64): i32
+extern "asm" function _gfx_draw_text(svc: *font.Service, s: *blit.BlitSurface, params: *font.DrawParams, ptr: *const u8, len: u64): i32
+extern "asm" function _gfx_pack_find(pack: *const u8, plen: u64, name: *const u8, nlen: u64, out_e: *vec.PackEntry): u64
+extern "asm" function _gfx_vec_render(s: *blit.BlitSurface, spec: *vec.RenderSpec): u64
+
+asm [=[
+contract _gfx_scale_q16
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_scale_min1
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_div_u64
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_accent_shade
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_draw_rounded
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_draw_bordered
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_line_metrics
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_measure_text
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_draw_text
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_pack_find
+    inputs    abi.arg0, abi.arg1, abi.arg2, abi.arg3, abi.arg4
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_vec_render
+    inputs    abi.arg0, abi.arg1
+    outputs   abi.ret0
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+]=]
+
+// ============================================================================
+// Constants & Limits
+// ============================================================================
+
+export const DEFAULT_COLS: u32      = 80
+export const DEFAULT_ROWS: u32      = 28
+export const MAX_COLS: u32          = 200
+export const MAX_ROWS: u32          = 64
+export const MAX_CELLS: u32         = MAX_COLS * MAX_ROWS
+export const HEADER_HEIGHT_PT: i32  = 38
+export const PAD_X_PT: i32          = 8
+export const PAD_Y_PT: i32          = 6
+export const RESIZE_BORDER_PT: i32  = 6
+export const DOUBLE_CLICK_NS: u64   = 400000000
+
+// Cell attribute bits
+export const ATTR_BOLD: u32         = 1 << 0
+export const ATTR_DIM: u32          = 1 << 1
+export const ATTR_UNDERLINE: u32    = 1 << 2
+export const ATTR_INVERSE: u32      = 1 << 3
+
+// Pointer / Key action results returned to terminal.asm
+export const ACTION_NONE: u32         = 0
+export const ACTION_CLOSE: u32        = 1
+export const ACTION_TOGGLE_MAX: u32   = 2
+export const ACTION_BEGIN_MOVE: u32   = 3
+export const ACTION_BEGIN_RESIZE: u32 = 4
+export const ACTION_REPAINT: u32      = 5
+
+// CSD chrome tracking ids
+const CHROME_NONE: u8     = 0
+const CHROME_CLOSE: u8    = 1
+const CHROME_MAXIMIZE: u8 = 2
+
+// USB HID Keyboard Usage IDs (Page 0x07)
+const HID_KEY_A: u32         = 0x04
+const HID_KEY_Z: u32         = 0x1D
+const HID_ENTER: u32         = 0x28
+const HID_ESC: u32           = 0x29
+const HID_BACKSPACE: u32     = 0x2A
+const HID_TAB: u32           = 0x2B
+const HID_LBRACKET: u32      = 0x2F
+const HID_RBRACKET: u32      = 0x30
+const HID_BACKSLASH: u32     = 0x31
+const HID_HOME: u32          = 0x4A
+const HID_PAGE_UP: u32       = 0x4B
+const HID_DELETE: u32        = 0x4C
+const HID_END: u32           = 0x4D
+const HID_PAGE_DOWN: u32     = 0x4E
+const HID_RIGHT: u32         = 0x4F
+const HID_LEFT: u32          = 0x50
+const HID_DOWN: u32          = 0x51
+const HID_UP: u32            = 0x52
+const HID_KP_ENTER: u32      = 0x58
+
+// Authentic elementary Terminal dark palette
+const TERM_BG_DEFAULT: u32   = 0xFF1E1E1E
+const TERM_FG_DEFAULT: u32   = 0xFFEAEAEA
+
+// ============================================================================
+// Data Structures
+// ============================================================================
+
+export struct Cell
+    codepoint: u32
+    fg_argb:   u32
+    bg_argb:   u32
+    attr:      u32
+end
+const assert(sizeof(Cell) == 16)
+
+export struct RenderResources
+    fonts:       *font.Service
+    icons_pack:  *const u8
+    icons_len:   u64
+    scratch:     *u8
+    scratch_len: u64
+end
+
+export struct PointerOutcome
+    action: u32
+    aux:    u32
+end
+
+struct IconBox
+    x:    i32
+    y:    i32
+    size: i32
+    tint: u32
+end
+
+export struct State
+    parser:         vt.VtParser
+    cells:          *Cell
+    log_w:          i32
+    log_h:          i32
+    native_w:       i32
+    native_h:       i32
+    scale_q16:      u32
+    theme:          u32
+    accent:         u32
+    focused:        u32
+    maximized:      u32
+    cols:           u32
+    rows:           u32
+    cursor_x:       u32
+    cursor_y:       u32
+    saved_x:        u32
+    saved_y:        u32
+    prev_cursor_y:  u32
+    cursor_visible: u32
+    wrap_pending:   u32
+    scroll_top:     u32
+    scroll_bottom:  u32
+    cur_fg:         u32
+    cur_bg:         u32
+    cur_attr:       u32
+    saved_fg:       u32
+    saved_bg:       u32
+    saved_attr:     u32
+    g0_dec_special: u32
+    header_h_px:    i32
+    pad_x_px:       i32
+    pad_y_px:       i32
+    cell_w_px:      i32
+    cell_h_px:      i32
+    cell_ascent_px: i32
+    mono_ppem_q6:   u32
+    dirty_full:     u32
+    dirty_header:   u32
+    title_changed:  u32
+    title_len:      u32
+    last_click_ns:  u64
+    last_click_x:   i32
+    last_click_y:   i32
+    chrome_hover:   u8
+    chrome_press:   u8
+    chrome_inside:  u8
+    _pad0:          u8
+    dirty_rows:     [64]u8
+    title:          [48]u8
+end
+
+region text
+
+    asm [=[
+align 4
+_gfx_scale_q16:
+    do
+        tail_invoke math.scale_q16
+    end
+align 4
+_gfx_scale_min1:
+    do
+        tail_invoke math.scale_q16_min1
+    end
+align 4
+_gfx_div_u64:
+    do
+        tail_invoke math.divide_unsigned_64
+    end
+align 4
+_gfx_accent_shade:
+    do
+        tail_invoke color.accent_shade
+    end
+align 4
+_gfx_draw_rounded:
+    do
+        frame save abi.lr, align 16
+            invoke surf.draw_rounded_box
+        end
+        ret
+    end
+align 4
+_gfx_draw_bordered:
+    do
+        frame save abi.lr, align 16
+            invoke surf.draw_bordered_box
+        end
+        ret
+    end
+align 4
+_gfx_line_metrics:
+    do
+        tail_invoke font.line_metrics
+    end
+align 4
+_gfx_measure_text:
+    do
+        tail_invoke font.measure_text
+    end
+align 4
+_gfx_draw_text:
+    do
+        tail_invoke font.draw_text
+    end
+align 4
+_gfx_pack_find:
+    do
+        frame save abi.lr, align 16
+            invoke vec.pack_find
+        end
+        ret
+    end
+align 4
+_gfx_vec_render:
+    do
+        frame save abi.lr, align 16
+            invoke vec.render
+        end
+        ret
+    end
+]=]
+
+    // ========================================================================
+    // Elementary / Solarized ANSI 16 + xterm-256 Color Palette
+    // ========================================================================
+
+    function ansi_16_color(idx: u32): u32
+        if idx == 0 then return 0xFF1E1E1E end
+        if idx == 1 then return 0xFFED5353 end
+        if idx == 2 then return 0xFF68B723 end
+        if idx == 3 then return 0xFFF9C440 end
+        if idx == 4 then return 0xFF3689E6 end
+        if idx == 5 then return 0xFFA56DE2 end
+        if idx == 6 then return 0xFF43D6B5 end
+        if idx == 7 then return 0xFFD4D4D4 end
+        if idx == 8 then return 0xFF555761 end
+        if idx == 9 then return 0xFFFF8C82 end
+        if idx == 10 then return 0xFF9BDB4D end
+        if idx == 11 then return 0xFFFFE16B end
+        if idx == 12 then return 0xFF64BAFF end
+        if idx == 13 then return 0xFFCD9EF7 end
+        if idx == 14 then return 0xFF6BE5C8 end
+        return 0xFFFAFAFA
+    end
+
+    function cube_channel(v: u32): u32
+        if v == 0 then return 0 end
+        return 55 + v * 40
+    end
+
+    function ansi_256_color(idx: u32): u32
+        if idx < 16 then
+            return ansi_16_color(idx)
+        end
+        if idx < 232 then
+            local n: u32 = idx - 16
+            local r_i: u32 = _gfx_div_u64(n as u64, 36) as u32
+            local rem: u32 = n - (r_i * 36)
+            local g_i: u32 = _gfx_div_u64(rem as u64, 6) as u32
+            local b_i: u32 = rem - (g_i * 6)
+            local r: u32 = cube_channel(r_i)
+            local g: u32 = cube_channel(g_i)
+            local b: u32 = cube_channel(b_i)
+            return 0xFF000000 | (r << 16) | (g << 8) | b
+        end
+        local gray: u32 = 8 + (idx - 232) * 10
+        if gray > 255 then gray = 255 end
+        return 0xFF000000 | (gray << 16) | (gray << 8) | gray
+    end
+
+    function dim_color(argb: u32): u32
+        local r: u32 = ((argb >> 16) & 0xFF) * 170 >> 8
+        local g: u32 = ((argb >> 8) & 0xFF) * 170 >> 8
+        local b: u32 = (argb & 0xFF) * 170 >> 8
+        return 0xFF000000 | (r << 16) | (g << 8) | b
+    end
+
+    // ========================================================================
+    // Grid Helpers
+    // ========================================================================
+
+    function mark_row_dirty(st: *State, row: u32)
+        if row < MAX_ROWS then
+            st.dirty_rows[row] = 1
+        end
+    end
+
+    function mark_all_rows_dirty(st: *State)
+        local r: u32 = 0
+        while r < st.rows and r < MAX_ROWS do
+            st.dirty_rows[r] = 1
+            r += 1
+        end
+    end
+
+    function clear_cell(c: *Cell, fg: u32, bg: u32)
+        c.codepoint = 32
+        c.fg_argb = fg
+        c.bg_argb = bg
+        c.attr = 0
+    end
+
+    function clear_row_range(st: *State, row: u32, col_start: u32, col_end: u32)
+        if row >= MAX_ROWS then return end
+        local cs: u32 = col_start
+        local ce: u32 = col_end
+        if ce > MAX_COLS then ce = MAX_COLS end
+        local base: u32 = row * MAX_COLS
+        while cs < ce do
+            clear_cell(&st.cells[base + cs], st.cur_fg, st.cur_bg)
+            cs += 1
+        end
+        mark_row_dirty(st, row)
+    end
+
+    function clear_screen(st: *State)
+        local r: u32 = 0
+        while r < MAX_ROWS do
+            clear_row_range(st, r, 0, MAX_COLS)
+            r += 1
+        end
+    end
+
+    function scroll_region_up(st: *State, top: u32, bottom: u32, lines: u32)
+        if top >= bottom or bottom >= st.rows then return end
+        local count: u32 = lines
+        local span: u32 = (bottom - top) + 1
+        if count == 0 then count = 1 end
+        if count >= span then
+            local r: u32 = top
+            while r <= bottom do
+                clear_row_range(st, r, 0, st.cols)
+                r += 1
+            end
+            return
+        end
+        local dst_r: u32 = top
+        while dst_r + count <= bottom do
+            local src_r: u32 = dst_r + count
+            local dst_base: u32 = dst_r * MAX_COLS
+            local src_base: u32 = src_r * MAX_COLS
+            local c: u32 = 0
+            while c < st.cols do
+                st.cells[dst_base + c] = st.cells[src_base + c]
+                c += 1
+            end
+            mark_row_dirty(st, dst_r)
+            dst_r += 1
+        end
+        while dst_r <= bottom do
+            clear_row_range(st, dst_r, 0, st.cols)
+            dst_r += 1
+        end
+    end
+
+    function scroll_region_down(st: *State, top: u32, bottom: u32, lines: u32)
+        if top >= bottom or bottom >= st.rows then return end
+        local count: u32 = lines
+        local span: u32 = (bottom - top) + 1
+        if count == 0 then count = 1 end
+        if count >= span then
+            local r: u32 = top
+            while r <= bottom do
+                clear_row_range(st, r, 0, st.cols)
+                r += 1
+            end
+            return
+        end
+        local dst_r: u32 = bottom
+        while dst_r >= top + count do
+            local src_r: u32 = dst_r - count
+            local dst_base: u32 = dst_r * MAX_COLS
+            local src_base: u32 = src_r * MAX_COLS
+            local c: u32 = 0
+            while c < st.cols do
+                st.cells[dst_base + c] = st.cells[src_base + c]
+                c += 1
+            end
+            mark_row_dirty(st, dst_r)
+            if dst_r == 0 then break end
+            dst_r -= 1
+        end
+        local r: u32 = top
+        while r < top + count do
+            clear_row_range(st, r, 0, st.cols)
+            r += 1
+        end
+    end
+
+    function set_default_title(st: *State)
+        local s: *const u8 = "Terminal"
+        local i: u32 = 0
+        while i < 8 do
+            st.title[i] = s[i]
+            i += 1
+        end
+        st.title[8] = 0
+        st.title_len = 8
+    end
+
+    // ========================================================================
+    // Lifecycle & Configure
+    // ========================================================================
+
+    export function init(st: *State, cells: *Cell)
+        vt.vt_init(&st.parser)
+        st.cells = cells
+        st.log_w = 720
+        st.log_h = 480
+        st.native_w = 720
+        st.native_h = 480
+        st.scale_q16 = math.SCALE_ONE as u32
+        st.theme = color.THEME_DARK as u32
+        st.accent = color.ACCENT_BLUE as u32
+        st.focused = 1
+        st.maximized = 0
+        st.cols = DEFAULT_COLS
+        st.rows = DEFAULT_ROWS
+        st.cursor_x = 0
+        st.cursor_y = 0
+        st.saved_x = 0
+        st.saved_y = 0
+        st.prev_cursor_y = 0
+        st.cursor_visible = 1
+        st.wrap_pending = 0
+        st.scroll_top = 0
+        st.scroll_bottom = DEFAULT_ROWS - 1
+        st.cur_fg = TERM_FG_DEFAULT
+        st.cur_bg = TERM_BG_DEFAULT
+        st.cur_attr = 0
+        st.saved_fg = TERM_FG_DEFAULT
+        st.saved_bg = TERM_BG_DEFAULT
+        st.saved_attr = 0
+        st.g0_dec_special = 0
+        st.header_h_px = HEADER_HEIGHT_PT
+        st.pad_x_px = PAD_X_PT
+        st.pad_y_px = PAD_Y_PT
+        st.cell_w_px = 8
+        st.cell_h_px = 16
+        st.cell_ascent_px = 12
+        st.mono_ppem_q6 = 13 * 64
+        st.dirty_full = 1
+        st.dirty_header = 1
+        st.title_changed = 0
+        st.last_click_ns = 0
+        st.last_click_x = 0
+        st.last_click_y = 0
+        st.chrome_hover = CHROME_NONE
+        st.chrome_press = CHROME_NONE
+        st.chrome_inside = 0
+        set_default_title(st)
+        clear_screen(st)
+    end
+
+    export function configure(st: *State, cfg: *const proto.ConfigureEvent, fonts: *font.Service)
+        local sc: u32 = cfg.scale_q16
+        if sc < 32768 then sc = math.SCALE_ONE as u32 end
+        st.log_w = cfg.width as i32
+        st.log_h = cfg.height as i32
+        st.native_w = cfg.native_width as i32
+        st.native_h = cfg.native_height as i32
+        st.scale_q16 = sc
+        st.theme = cfg.theme
+        st.accent = cfg.accent
+        if (cfg.states & (proto.STATE_FOCUSED as u32)) ~= 0 then
+            st.focused = 1
+        else
+            st.focused = 0
+        end
+        if (cfg.states & (proto.STATE_MAXIMIZED as u32)) ~= 0 then
+            st.maximized = 1
+        else
+            st.maximized = 0
+        end
+
+        st.header_h_px = _gfx_scale_min1(HEADER_HEIGHT_PT, sc)
+        if st.header_h_px > st.native_h then st.header_h_px = st.native_h end
+        st.pad_x_px = _gfx_scale_q16(PAD_X_PT, sc)
+        st.pad_y_px = _gfx_scale_q16(PAD_Y_PT, sc)
+
+        // 13pt Roboto Mono at live Q16.16 Retina scale
+        local ppem_q6: u32 = ((13 * sc) + 512) >> 10
+        if ppem_q6 < 8 * 64 then ppem_q6 = 8 * 64 end
+        st.mono_ppem_q6 = ppem_q6
+
+        local cw: i32 = _gfx_scale_min1(8, sc)
+        local ch: i32 = _gfx_scale_min1(16, sc)
+        local asc: i32 = _gfx_scale_min1(12, sc)
+        if (fonts as u64) ~= 0 then
+            local lm: font.LineMetrics
+            if _gfx_line_metrics(fonts, font.FACE_MONO_REGULAR as u32, ppem_q6, &lm) == 0 then
+                if lm.mono_adv >= 4 then cw = lm.mono_adv end
+                if lm.line_h_px >= 8 then ch = lm.line_h_px end
+                if lm.ascent_px >= 4 then asc = lm.ascent_px end
+            end
+        end
+        st.cell_w_px = cw
+        st.cell_h_px = ch
+        st.cell_ascent_px = asc
+
+        // Dynamically resize cell grid to fit viewport
+        local avail_w: i32 = st.native_w - (st.pad_x_px * 2)
+        local avail_h: i32 = st.native_h - st.header_h_px - (st.pad_y_px * 2)
+        if avail_w < cw then avail_w = cw end
+        if avail_h < ch then avail_h = ch end
+        local new_cols: u32 = _gfx_div_u64(avail_w as u64, cw as u64) as u32
+        local new_rows: u32 = _gfx_div_u64(avail_h as u64, ch as u64) as u32
+        if new_cols < 16 then new_cols = 16 end
+        if new_cols > MAX_COLS then new_cols = MAX_COLS end
+        if new_rows < 4 then new_rows = 4 end
+        if new_rows > MAX_ROWS then new_rows = MAX_ROWS end
+
+        st.cols = new_cols
+        st.rows = new_rows
+        st.scroll_top = 0
+        st.scroll_bottom = new_rows - 1
+        if st.cursor_x >= new_cols then st.cursor_x = new_cols - 1 end
+        if st.cursor_y >= new_rows then st.cursor_y = new_rows - 1 end
+        st.wrap_pending = 0
+        st.dirty_full = 1
+        st.dirty_header = 1
+    end
+
+    export function set_focus(st: *State, focused: u32)
+        local f: u32 = 0
+        if focused ~= 0 then f = 1 end
+        if st.focused ~= f then
+            st.focused = f
+            st.dirty_header = 1
+            mark_row_dirty(st, st.cursor_y)
+        end
+    end
+
+    // ========================================================================
+    // VT500 / ANSI Stream Dispatch (Powered by std/tui/vt.asm)
+    // ========================================================================
+
+    function apply_sgr(st: *State, ev: *const vt.VtEvent)
+        local cur: u32 = 0
+        local op: vt.VtSgrOp
+        while true do
+            local next_cur: u32, ok: bool = vt.vt_sgr_next(ev, cur, &op)
+            if not ok then break end
+            cur = next_cur
+
+            if op.kind == (vt.VT_SGR_ATTR as u32) then
+                local code: u32 = op.code
+                if code == 0 then
+                    st.cur_fg = TERM_FG_DEFAULT
+                    st.cur_bg = TERM_BG_DEFAULT
+                    st.cur_attr = 0
+                elseif code == 1 then
+                    st.cur_attr |= ATTR_BOLD
+                elseif code == 2 then
+                    st.cur_attr |= ATTR_DIM
+                elseif code == 4 then
+                    st.cur_attr |= ATTR_UNDERLINE
+                elseif code == 7 then
+                    st.cur_attr |= ATTR_INVERSE
+                elseif code == 22 then
+                    st.cur_attr &= (~(ATTR_BOLD | ATTR_DIM))
+                elseif code == 24 then
+                    st.cur_attr &= (~ATTR_UNDERLINE)
+                elseif code == 27 then
+                    st.cur_attr &= (~ATTR_INVERSE)
+                elseif code >= 30 and code <= 37 then
+                    local idx: u32 = code - 30
+                    if (st.cur_attr & ATTR_BOLD) ~= 0 then idx += 8 end
+                    st.cur_fg = ansi_16_color(idx)
+                elseif code == 39 then
+                    st.cur_fg = TERM_FG_DEFAULT
+                elseif code >= 40 and code <= 47 then
+                    st.cur_bg = ansi_16_color(code - 40)
+                elseif code == 49 then
+                    st.cur_bg = TERM_BG_DEFAULT
+                elseif code >= 90 and code <= 97 then
+                    st.cur_fg = ansi_16_color(8 + (code - 90))
+                elseif code >= 100 and code <= 107 then
+                    st.cur_bg = ansi_16_color(8 + (code - 100))
+                end
+            elseif op.kind == (vt.VT_SGR_FG_256 as u32) then
+                st.cur_fg = ansi_256_color(op.val)
+            elseif op.kind == (vt.VT_SGR_BG_256 as u32) then
+                st.cur_bg = ansi_256_color(op.val)
+            elseif op.kind == (vt.VT_SGR_FG_RGB as u32) then
+                st.cur_fg = 0xFF000000 | (op.val & 0x00FFFFFF)
+            elseif op.kind == (vt.VT_SGR_BG_RGB as u32) then
+                st.cur_bg = 0xFF000000 | (op.val & 0x00FFFFFF)
+            end
+        end
+    end
+
+    function line_feed(st: *State)
+        st.wrap_pending = 0
+        if st.cursor_y == st.scroll_bottom then
+            scroll_region_up(st, st.scroll_top, st.scroll_bottom, 1)
+        elseif st.cursor_y + 1 < st.rows then
+            st.cursor_y += 1
+        end
+    end
+
+    function handle_csi(st: *State, ev: *const vt.VtEvent)
+        local fb: u8 = ev.final_byte
+        local p0: u32 = ev.params[0] as u32
+        local p1: u32 = ev.params[1] as u32
+
+        if ev.priv == ('?' as u8) then
+            // DEC private modes (e.g. ?25h / ?25l cursor visibility)
+            if p0 == 25 then
+                if fb == ('h' as u8) then
+                    st.cursor_visible = 1
+                    mark_row_dirty(st, st.cursor_y)
+                elseif fb == ('l' as u8) then
+                    st.cursor_visible = 0
+                    mark_row_dirty(st, st.cursor_y)
+                end
+            end
+            return
+        end
+        if ev.priv ~= 0 or ev.inter_cnt ~= 0 then
+            return
+        end
+
+        if fb == ('m' as u8) then
+            apply_sgr(st, ev)
+        elseif fb == ('H' as u8) or fb == ('f' as u8) then
+            local ry: u32 = 0
+            local rx: u32 = 0
+            if p0 > 0 then ry = p0 - 1 end
+            if p1 > 0 then rx = p1 - 1 end
+            if ry >= st.rows then ry = st.rows - 1 end
+            if rx >= st.cols then rx = st.cols - 1 end
+            st.cursor_y = ry
+            st.cursor_x = rx
+            st.wrap_pending = 0
+        elseif fb == ('A' as u8) then
+            local d: u32 = p0
+            if d == 0 then d = 1 end
+            if d > st.cursor_y then st.cursor_y = 0 else st.cursor_y -= d end
+            st.wrap_pending = 0
+        elseif fb == ('B' as u8) then
+            local d: u32 = p0
+            if d == 0 then d = 1 end
+            st.cursor_y += d
+            if st.cursor_y >= st.rows then st.cursor_y = st.rows - 1 end
+            st.wrap_pending = 0
+        elseif fb == ('C' as u8) then
+            local d: u32 = p0
+            if d == 0 then d = 1 end
+            st.cursor_x += d
+            if st.cursor_x >= st.cols then st.cursor_x = st.cols - 1 end
+            st.wrap_pending = 0
+        elseif fb == ('D' as u8) then
+            local d: u32 = p0
+            if d == 0 then d = 1 end
+            if d > st.cursor_x then st.cursor_x = 0 else st.cursor_x -= d end
+            st.wrap_pending = 0
+        elseif fb == ('E' as u8) then
+            local d: u32 = p0
+            if d == 0 then d = 1 end
+            st.cursor_x = 0
+            st.cursor_y += d
+            if st.cursor_y >= st.rows then st.cursor_y = st.rows - 1 end
+            st.wrap_pending = 0
+        elseif fb == ('F' as u8) then
+            local d: u32 = p0
+            if d == 0 then d = 1 end
+            st.cursor_x = 0
+            if d > st.cursor_y then st.cursor_y = 0 else st.cursor_y -= d end
+            st.wrap_pending = 0
+        elseif fb == ('G' as u8) then
+            local rx: u32 = 0
+            if p0 > 0 then rx = p0 - 1 end
+            if rx >= st.cols then rx = st.cols - 1 end
+            st.cursor_x = rx
+            st.wrap_pending = 0
+        elseif fb == ('d' as u8) then
+            local ry: u32 = 0
+            if p0 > 0 then ry = p0 - 1 end
+            if ry >= st.rows then ry = st.rows - 1 end
+            st.cursor_y = ry
+            st.wrap_pending = 0
+        elseif fb == ('J' as u8) then
+            if p0 == 2 or p0 == 3 then
+                local r: u32 = 0
+                while r < st.rows do
+                    clear_row_range(st, r, 0, st.cols)
+                    r += 1
+                end
+            elseif p0 == 0 then
+                clear_row_range(st, st.cursor_y, st.cursor_x, st.cols)
+                local r: u32 = st.cursor_y + 1
+                while r < st.rows do
+                    clear_row_range(st, r, 0, st.cols)
+                    r += 1
+                end
+            elseif p0 == 1 then
+                local r: u32 = 0
+                while r < st.cursor_y do
+                    clear_row_range(st, r, 0, st.cols)
+                    r += 1
+                end
+                clear_row_range(st, st.cursor_y, 0, st.cursor_x + 1)
+            end
+        elseif fb == ('K' as u8) then
+            if p0 == 2 then
+                clear_row_range(st, st.cursor_y, 0, st.cols)
+            elseif p0 == 0 then
+                clear_row_range(st, st.cursor_y, st.cursor_x, st.cols)
+            elseif p0 == 1 then
+                clear_row_range(st, st.cursor_y, 0, st.cursor_x + 1)
+            end
+        elseif fb == ('L' as u8) then
+            if st.cursor_y >= st.scroll_top and st.cursor_y <= st.scroll_bottom then
+                scroll_region_down(st, st.cursor_y, st.scroll_bottom, p0)
+            end
+        elseif fb == ('M' as u8) then
+            if st.cursor_y >= st.scroll_top and st.cursor_y <= st.scroll_bottom then
+                scroll_region_up(st, st.cursor_y, st.scroll_bottom, p0)
+            end
+        elseif fb == ('S' as u8) then
+            scroll_region_up(st, st.scroll_top, st.scroll_bottom, p0)
+        elseif fb == ('T' as u8) then
+            scroll_region_down(st, st.scroll_top, st.scroll_bottom, p0)
+        elseif fb == ('P' as u8) then
+            // DCH: delete characters on current line
+            local n: u32 = p0
+            if n == 0 then n = 1 end
+            local base: u32 = st.cursor_y * MAX_COLS
+            local c: u32 = st.cursor_x
+            while c + n < st.cols do
+                st.cells[base + c] = st.cells[base + c + n]
+                c += 1
+            end
+            clear_row_range(st, st.cursor_y, c, st.cols)
+        elseif fb == ('@' as u8) then
+            // ICH: insert blank characters on current line
+            local n: u32 = p0
+            if n == 0 then n = 1 end
+            local base: u32 = st.cursor_y * MAX_COLS
+            local c: u32 = st.cols - 1
+            while c >= st.cursor_x + n do
+                st.cells[base + c] = st.cells[base + c - n]
+                if c == 0 then break end
+                c -= 1
+            end
+            local end_c: u32 = st.cursor_x + n
+            if end_c > st.cols then end_c = st.cols end
+            clear_row_range(st, st.cursor_y, st.cursor_x, end_c)
+        elseif fb == ('X' as u8) then
+            // ECH: erase characters
+            local n: u32 = p0
+            if n == 0 then n = 1 end
+            local end_c: u32 = st.cursor_x + n
+            if end_c > st.cols then end_c = st.cols end
+            clear_row_range(st, st.cursor_y, st.cursor_x, end_c)
+        elseif fb == ('r' as u8) then
+            // DECSTBM: set top and bottom scroll margins
+            local top: u32 = 0
+            local bot: u32 = st.rows - 1
+            if p0 > 0 then top = p0 - 1 end
+            if p1 > 0 then bot = p1 - 1 end
+            if bot >= st.rows then bot = st.rows - 1 end
+            if top < bot then
+                st.scroll_top = top
+                st.scroll_bottom = bot
+            else
+                st.scroll_top = 0
+                st.scroll_bottom = st.rows - 1
+            end
+            st.cursor_x = 0
+            st.cursor_y = 0
+            st.wrap_pending = 0
+        elseif fb == ('s' as u8) then
+            st.saved_x = st.cursor_x
+            st.saved_y = st.cursor_y
+        elseif fb == ('u' as u8) then
+            st.cursor_x = st.saved_x
+            st.cursor_y = st.saved_y
+            if st.cursor_x >= st.cols then st.cursor_x = st.cols - 1 end
+            if st.cursor_y >= st.rows then st.cursor_y = st.rows - 1 end
+            st.wrap_pending = 0
+        end
+    end
+
+    function handle_osc(st: *State, ev: *const vt.VtEvent)
+        local len: u32 = ev.cp_or_len
+        if len < 2 or ev.osc_ptr == 0 then return end
+        local p: *const u8 = ev.osc_ptr as *const u8
+        if (p[0] == ('0' as u8) or p[0] == ('2' as u8)) and p[1] == (';' as u8) then
+            local src_len: u32 = len - 2
+            if src_len > 47 then src_len = 47 end
+            local i: u32 = 0
+            while i < src_len do
+                st.title[i] = p[i + 2]
+                i += 1
+            end
+            st.title[src_len] = 0
+            st.title_len = src_len
+            st.title_changed = 1
+            st.dirty_header = 1
+        end
+    end
+
+    export function feed_bytes(st: *State, data: *const u8, len: u64)
+        if len == 0 then return end
+        local old_y: u32 = st.cursor_y
+        local ev: vt.VtEvent
+        local pos: u64 = 0
+
+        while pos < len do
+            local ptr: *const u8 = ((data as u64) + pos) as *const u8
+            local rem: usize = (len - pos) as usize
+            local n: usize = vt.vt_next(&st.parser, ptr, rem, &ev)
+            pos += n as u64
+
+            local kind: u8 = ev.kind
+            if kind == (vt.VT_EV_NONE as u8) then
+                break
+            elseif kind == (vt.VT_EV_PRINT as u8) then
+                local cp: u32 = ev.cp_or_len
+                if st.g0_dec_special ~= 0 then
+                    cp = vt.vt_dec_special_cp(cp)
+                end
+                if st.wrap_pending ~= 0 then
+                    st.cursor_x = 0
+                    line_feed(st)
+                end
+                if st.cursor_y < MAX_ROWS and st.cursor_x < MAX_COLS then
+                    local idx: u32 = st.cursor_y * MAX_COLS + st.cursor_x
+                    st.cells[idx].codepoint = cp
+                    st.cells[idx].fg_argb = st.cur_fg
+                    st.cells[idx].bg_argb = st.cur_bg
+                    st.cells[idx].attr = st.cur_attr
+                    mark_row_dirty(st, st.cursor_y)
+                end
+                if st.cursor_x + 1 >= st.cols then
+                    st.wrap_pending = 1
+                else
+                    st.cursor_x += 1
+                end
+            elseif kind == (vt.VT_EV_EXECUTE as u8) then
+                local fb: u8 = ev.final_byte
+                if fb == 13 then
+                    st.cursor_x = 0
+                    st.wrap_pending = 0
+                elseif fb == 10 or fb == 11 or fb == 12 then
+                    // Treat LF as CRLF for clean bare-metal Groudon shell output
+                    st.cursor_x = 0
+                    line_feed(st)
+                elseif fb == 8 then
+                    st.wrap_pending = 0
+                    if st.cursor_x > 0 then st.cursor_x -= 1 end
+                    mark_row_dirty(st, st.cursor_y)
+                elseif fb == 9 then
+                    st.wrap_pending = 0
+                    local nx: u32 = (st.cursor_x + 8) & (~(7 as u32))
+                    if nx >= st.cols then nx = st.cols - 1 end
+                    st.cursor_x = nx
+                end
+            elseif kind == (vt.VT_EV_ESC as u8) then
+                local fb: u8 = ev.final_byte
+                if ev.inter_cnt == 0 then
+                    if fb == ('7' as u8) then
+                        st.saved_x = st.cursor_x
+                        st.saved_y = st.cursor_y
+                        st.saved_fg = st.cur_fg
+                        st.saved_bg = st.cur_bg
+                        st.saved_attr = st.cur_attr
+                    elseif fb == ('8' as u8) then
+                        st.cursor_x = st.saved_x
+                        st.cursor_y = st.saved_y
+                        st.cur_fg = st.saved_fg
+                        st.cur_bg = st.saved_bg
+                        st.cur_attr = st.saved_attr
+                        if st.cursor_x >= st.cols then st.cursor_x = st.cols - 1 end
+                        if st.cursor_y >= st.rows then st.cursor_y = st.rows - 1 end
+                        st.wrap_pending = 0
+                    elseif fb == ('M' as u8) then
+                        if st.cursor_y == st.scroll_top then
+                            scroll_region_down(st, st.scroll_top, st.scroll_bottom, 1)
+                        elseif st.cursor_y > 0 then
+                            st.cursor_y -= 1
+                        end
+                    elseif fb == ('c' as u8) then
+                        st.cur_fg = TERM_FG_DEFAULT
+                        st.cur_bg = TERM_BG_DEFAULT
+                        st.cur_attr = 0
+                        st.g0_dec_special = 0
+                        st.cursor_x = 0
+                        st.cursor_y = 0
+                        st.wrap_pending = 0
+                        st.scroll_top = 0
+                        st.scroll_bottom = st.rows - 1
+                        clear_screen(st)
+                    end
+                elseif ev.inter == ('(' as u8) then
+                    if fb == ('0' as u8) then
+                        st.g0_dec_special = 1
+                    else
+                        st.g0_dec_special = 0
+                    end
+                end
+            elseif kind == (vt.VT_EV_CSI as u8) then
+                handle_csi(st, &ev)
+            elseif kind == (vt.VT_EV_OSC as u8) then
+                handle_osc(st, &ev)
+            end
+        end
+
+        mark_row_dirty(st, old_y)
+        mark_row_dirty(st, st.cursor_y)
+        st.prev_cursor_y = st.cursor_y
+    end
+
+    export function write_offline_banner(st: *State)
+        local msg: *const u8 = "\x1b[1;36mGroudon Terminal\x1b[0m \x1b[90m(standalone mode — no console_stream attached)\x1b[0m\nType commands or connect via Rayquaza shell.gex.\n\n\x1b[1;32mgroudon\x1b[0m:\x1b[1;34m~\x1b[0m$ "
+        local len: u64 = 0
+        while msg[len] ~= 0 do
+            len += 1
+        end
+        feed_bytes(st, msg, len)
+    end
+
+    // ========================================================================
+    // Keyboard -> UTF-8 / VT100 Byte Translation
+    // ========================================================================
+
+    function encode_utf8(cp: u32, out: *u8): u32
+        if cp < 0x80 then
+            out[0] = cp as u8
+            return 1
+        elseif cp < 0x800 then
+            out[0] = (0xC0 | (cp >> 6)) as u8
+            out[1] = (0x80 | (cp & 0x3F)) as u8
+            return 2
+        elseif cp < 0x10000 then
+            out[0] = (0xE0 | (cp >> 12)) as u8
+            out[1] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+            out[2] = (0x80 | (cp & 0x3F)) as u8
+            return 3
+        elseif cp <= 0x10FFFF then
+            out[0] = (0xF0 | (cp >> 18)) as u8
+            out[1] = (0x80 | ((cp >> 12) & 0x3F)) as u8
+            out[2] = (0x80 | ((cp >> 6) & 0x3F)) as u8
+            out[3] = (0x80 | (cp & 0x3F)) as u8
+            return 4
+        end
+        return 0
+    end
+
+    export function translate_key(hid_code: u32, utf32: u32, modifiers: u32, key_flags: u32, out_buf: *u8): u32
+        if (key_flags & ((devt.KEY_DOWN as u32) | (devt.KEY_REPEAT as u32))) == 0 then
+            return 0
+        end
+
+        // Ctrl combinations (Ctrl+A..Z -> 0x01..0x1A, Ctrl+[\] -> 0x1B..0x1D)
+        if (modifiers & (devt.MOD_CTRL as u32)) ~= 0 then
+            if hid_code >= HID_KEY_A and hid_code <= HID_KEY_Z then
+                out_buf[0] = ((hid_code - HID_KEY_A) + 1) as u8
+                return 1
+            elseif hid_code == HID_LBRACKET then
+                out_buf[0] = 0x1B
+                return 1
+            elseif hid_code == HID_BACKSLASH then
+                out_buf[0] = 0x1C
+                return 1
+            elseif hid_code == HID_RBRACKET then
+                out_buf[0] = 0x1D
+                return 1
+            end
+        end
+
+        if hid_code == HID_ENTER or hid_code == HID_KP_ENTER then
+            out_buf[0] = 0x0D
+            return 1
+        elseif hid_code == HID_BACKSPACE then
+            out_buf[0] = 0x7F
+            return 1
+        elseif hid_code == HID_TAB then
+            out_buf[0] = 0x09
+            return 1
+        elseif hid_code == HID_ESC then
+            out_buf[0] = 0x1B
+            return 1
+        elseif hid_code == HID_UP then
+            out_buf[0] = 0x1B
+            out_buf[1] = '[' as u8
+            out_buf[2] = 'A' as u8
+            return 3
+        elseif hid_code == HID_DOWN then
+            out_buf[0] = 0x1B
+            out_buf[1] = '[' as u8
+            out_buf[2] = 'B' as u8
+            return 3
+        elseif hid_code == HID_RIGHT then
+            out_buf[0] = 0x1B
+            out_buf[1] = '[' as u8
+            out_buf[2] = 'C' as u8
+            return 3
+        elseif hid_code == HID_LEFT then
+            out_buf[0] = 0x1B
+            out_buf[1] = '[' as u8
+            out_buf[2] = 'D' as u8
+            return 3
+        elseif hid_code == HID_HOME then
+            out_buf[0] = 0x1B
+            out_buf[1] = '[' as u8
+            out_buf[2] = 'H' as u8
+            return 3
+        elseif hid_code == HID_END then
+            out_buf[0] = 0x1B
+            out_buf[1] = '[' as u8
+            out_buf[2] = 'F' as u8
+            return 3
+        elseif hid_code == HID_DELETE then
+            out_buf[0] = 0x1B
+            out_buf[1] = '[' as u8
+            out_buf[2] = '3' as u8
+            out_buf[3] = '~' as u8
+            return 4
+        elseif hid_code == HID_PAGE_UP then
+            out_buf[0] = 0x1B
+            out_buf[1] = '[' as u8
+            out_buf[2] = '5' as u8
+            out_buf[3] = '~' as u8
+            return 4
+        elseif hid_code == HID_PAGE_DOWN then
+            out_buf[0] = 0x1B
+            out_buf[1] = '[' as u8
+            out_buf[2] = '6' as u8
+            out_buf[3] = '~' as u8
+            return 4
+        end
+
+        if utf32 >= 0x20 then
+            return encode_utf8(utf32, out_buf)
+        end
+        return 0
+    end
+
+    // ========================================================================
+    // CSD Pointer Hit-Testing (HeaderBar Close/Max/Drag/Double-Click & 8-Edge Resize)
+    // ========================================================================
+
+    function detect_resize_edge(st: *const State, lx: i32, ly: i32): u32
+        if st.maximized ~= 0 then return 0 end
+        if lx < 0 or ly < 0 or lx >= st.log_w or ly >= st.log_h then return 0 end
+        local edges: u32 = 0
+        if lx < RESIZE_BORDER_PT then
+            edges |= proto.EDGE_LEFT as u32
+        elseif lx >= st.log_w - RESIZE_BORDER_PT then
+            edges |= proto.EDGE_RIGHT as u32
+        end
+        if ly < RESIZE_BORDER_PT then
+            edges |= proto.EDGE_TOP as u32
+        elseif ly >= st.log_h - RESIZE_BORDER_PT then
+            edges |= proto.EDGE_BOTTOM as u32
+        end
+        return edges
+    end
+
+    function hit_header_button(st: *const State, lx: i32, ly: i32): u8
+        if ly < 7 or ly >= 31 then return CHROME_NONE end
+        if lx >= 6 and lx < 30 then return CHROME_CLOSE end
+        if lx >= st.log_w - 30 and lx < st.log_w - 6 then return CHROME_MAXIMIZE end
+        return CHROME_NONE
+    end
+
+    export function on_pointer(st: *State, ev: *const proto.PointerEvent, now_ns: u64, out: *PointerOutcome)
+        local kind: u32 = ev.kind
+        local button: u32 = ev.button
+        out.action = ACTION_NONE
+        out.aux = 0
+        local lx: i32 = ev.x_q8 >> 8
+        local ly: i32 = ev.y_q8 >> 8
+
+        if kind == (proto.POINTER_LEAVE as u32) then
+            if st.chrome_hover ~= CHROME_NONE or st.chrome_inside ~= 0 then
+                st.chrome_hover = CHROME_NONE
+                st.chrome_inside = 0
+                st.dirty_header = 1
+                out.action = ACTION_REPAINT
+            end
+            return
+        end
+
+        local btn: u8 = hit_header_button(st, lx, ly)
+        if kind == (proto.POINTER_MOVE as u32) or kind == (proto.POINTER_ENTER as u32) then
+            local changed: bool = false
+            if st.chrome_hover ~= btn then
+                st.chrome_hover = btn
+                changed = true
+            end
+            if st.chrome_press ~= CHROME_NONE then
+                local ins: u8 = 0
+                if btn == st.chrome_press then ins = 1 end
+                if st.chrome_inside ~= ins then
+                    st.chrome_inside = ins
+                    changed = true
+                end
+            end
+            if changed then
+                st.dirty_header = 1
+                out.action = ACTION_REPAINT
+            end
+            return
+        end
+
+        if kind == (proto.POINTER_DOWN as u32) and button == 1 then
+            // 1. HeaderBar Close / Maximize buttons take priority over top corners
+            if btn ~= CHROME_NONE then
+                st.chrome_press = btn
+                st.chrome_inside = 1
+                st.dirty_header = 1
+                out.action = ACTION_REPAINT
+                return
+            end
+            // 2. 8-edge resize border
+            local edges: u32 = detect_resize_edge(st, lx, ly)
+            if edges ~= 0 then
+                out.action = ACTION_BEGIN_RESIZE
+                out.aux = edges
+                return
+            end
+            // 3. HeaderBar drag / double-click maximize toggle
+            if ly >= 0 and ly < HEADER_HEIGHT_PT then
+                local dx: i32 = lx - st.last_click_x
+                local dy: i32 = ly - st.last_click_y
+                if dx < 0 then dx = -dx end
+                if dy < 0 then dy = -dy end
+                if st.last_click_ns ~= 0 and now_ns >= st.last_click_ns and (now_ns - st.last_click_ns) <= DOUBLE_CLICK_NS and dx <= 6 and dy <= 6 then
+                    st.last_click_ns = 0
+                    out.action = ACTION_TOGGLE_MAX
+                    return
+                end
+                st.last_click_ns = now_ns
+                st.last_click_x = lx
+                st.last_click_y = ly
+                out.action = ACTION_BEGIN_MOVE
+                return
+            end
+            return
+        end
+
+        if kind == (proto.POINTER_UP as u32) and button == 1 then
+            if st.chrome_press ~= CHROME_NONE then
+                local pressed: u8 = st.chrome_press
+                local inside: bool = (btn == pressed)
+                st.chrome_press = CHROME_NONE
+                st.chrome_inside = 0
+                st.dirty_header = 1
+                if inside then
+                    if pressed == CHROME_CLOSE then
+                        out.action = ACTION_CLOSE
+                        return
+                    elseif pressed == CHROME_MAXIMIZE then
+                        out.action = ACTION_TOGGLE_MAX
+                        return
+                    end
+                end
+                out.action = ACTION_REPAINT
+            end
+        end
+    end
+
+    // ========================================================================
+    // Authentic 1:1 elementary Terminal Renderer (Damage-Only + Retina Q16.16)
+    // ========================================================================
+
+    function draw_icon(surf_dst: *blit.BlitSurface, res: *const RenderResources, name_ptr: *const u8, name_len: u64, ib: *const IconBox): bool
+        if (res.icons_pack as u64) == 0 or res.icons_len == 0 or (res.scratch as u64) == 0 or res.scratch_len == 0 then
+            return false
+        end
+        local entry: vec.PackEntry
+        if _gfx_pack_find(res.icons_pack, res.icons_len, name_ptr, name_len, &entry) ~= 0 then
+            return false
+        end
+        local rspec: vec.RenderSpec
+        rspec.src_ptr = entry.payload_ptr
+        rspec.src_len = entry.payload_len as u64
+        rspec.scratch_ptr = res.scratch as u64
+        rspec.scratch_len = res.scratch_len
+        rspec.dst_x = ib.x
+        rspec.dst_y = ib.y
+        rspec.dst_width = ib.size
+        rspec.dst_height = ib.size
+        rspec.tint_argb = ib.tint
+        if (entry.kind as u32) == (vec.PACK_KIND_DEFLATE as u32) then
+            rspec.flags = vec.RENDER_DEFLATE as u32
+        else
+            rspec.flags = 0
+        end
+        rspec.out_diag = 0
+        return _gfx_vec_render(surf_dst, &rspec) == 0
+    end
+
+    function paint_header(st: *const State, surf_dst: *blit.BlitSurface, res: *const RenderResources)
+        local sc: u32 = st.scale_q16
+        local hh: i32 = st.header_h_px
+        local nw: i32 = st.native_w
+
+        // Dark-by-default elementary HeaderBar gradient (#2B2B2B -> #242424)
+        local box: surf.RoundedBoxSpec
+        box.x = 0
+        box.y = 0
+        box.width = nw
+        box.height = hh
+        box.radius_px = 0
+        box._pad = 0
+        if st.focused ~= 0 then
+            box.fill_top = 0xFF2B2B2B
+            box.fill_bottom = 0xFF242424
+            box.highlight_color = 0x1CFFFFFF
+        else
+            box.fill_top = 0xFF262626
+            box.fill_bottom = 0xFF222222
+            box.highlight_color = 0x10FFFFFF
+        end
+        box.border_color = 0
+        _gfx_draw_bordered(surf_dst, &box)
+
+        // Crisp 1px bottom hairline border
+        local border_h: i32 = _gfx_scale_min1(1, sc)
+        if hh > border_h then
+            blit.fill_rect(surf_dst, 0, hh - border_h, nw, border_h, 0xFF141414)
+        end
+
+        local fg: u32 = 0xFFEAEAEA
+        if st.focused == 0 then fg = 0xFF9A9A9A end
+
+        local btn_sz: i32 = _gfx_scale_min1(24, sc)
+        local btn_y: i32 = (hh - btn_sz) >> 1
+        local btn_pad: i32 = _gfx_scale_q16(6, sc)
+        local icon_sz: i32 = _gfx_scale_min1(14, sc)
+
+        // Close button (top-left)
+        local cx: i32 = btn_pad
+        if st.chrome_hover == CHROME_CLOSE or (st.chrome_press == CHROME_CLOSE and st.chrome_inside ~= 0) then
+            local pill: surf.RoundedBoxSpec
+            pill.x = cx
+            pill.y = btn_y
+            pill.width = btn_sz
+            pill.height = btn_sz
+            pill.radius_px = btn_sz >> 1
+            pill._pad = 0
+            local tint: u32 = 0x1CFFFFFF
+            if st.chrome_press == CHROME_CLOSE and st.chrome_inside ~= 0 then tint = 0x32FFFFFF end
+            pill.fill_top = tint
+            pill.fill_bottom = tint
+            pill.border_color = 0
+            pill.highlight_color = 0
+            _gfx_draw_rounded(surf_dst, &pill)
+        end
+        local cix: i32 = cx + ((btn_sz - icon_sz) >> 1)
+        local ciy: i32 = btn_y + ((btn_sz - icon_sz) >> 1)
+        local cib: IconBox
+        cib.x = cix
+        cib.y = ciy
+        cib.size = icon_sz
+        cib.tint = fg
+        if not draw_icon(surf_dst, res, "window-close-symbolic", 21, &cib) then
+            if (res.fonts as u64) ~= 0 then
+                local dp_x: font.DrawParams
+                dp_x.face = font.FACE_SANS_SEMIBOLD as u32
+                dp_x.ppem_q6 = ((13 * sc) + 512) >> 10
+                dp_x.x_q6 = (cix + 3) << 6
+                dp_x.base_y = ciy + icon_sz - 2
+                dp_x.fg_argb = fg
+                dp_x.flags = 0
+                dp_x.cell_w = 0
+                dp_x._pad = 0
+                _gfx_draw_text(res.fonts, surf_dst, &dp_x, "x", 1)
+            end
+        end
+
+        // Maximize / Restore button (top-right)
+        local mx: i32 = nw - btn_pad - btn_sz
+        if mx < cx + btn_sz then mx = cx + btn_sz end
+        if st.chrome_hover == CHROME_MAXIMIZE or (st.chrome_press == CHROME_MAXIMIZE and st.chrome_inside ~= 0) then
+            local pill2: surf.RoundedBoxSpec
+            pill2.x = mx
+            pill2.y = btn_y
+            pill2.width = btn_sz
+            pill2.height = btn_sz
+            pill2.radius_px = btn_sz >> 1
+            pill2._pad = 0
+            local tint2: u32 = 0x1CFFFFFF
+            if st.chrome_press == CHROME_MAXIMIZE and st.chrome_inside ~= 0 then tint2 = 0x32FFFFFF end
+            pill2.fill_top = tint2
+            pill2.fill_bottom = tint2
+            pill2.border_color = 0
+            pill2.highlight_color = 0
+            _gfx_draw_rounded(surf_dst, &pill2)
+        end
+        local mix: i32 = mx + ((btn_sz - icon_sz) >> 1)
+        local miy: i32 = btn_y + ((btn_sz - icon_sz) >> 1)
+        local mib: IconBox
+        mib.x = mix
+        mib.y = miy
+        mib.size = icon_sz
+        mib.tint = fg
+        local drew_max: bool = false
+        if st.maximized ~= 0 then
+            drew_max = draw_icon(surf_dst, res, "window-restore-symbolic", 23, &mib)
+        else
+            drew_max = draw_icon(surf_dst, res, "window-maximize-symbolic", 24, &mib)
+        end
+        if not drew_max then
+            local bsq: surf.RoundedBoxSpec
+            bsq.x = mix + 2
+            bsq.y = miy + 2
+            bsq.width = icon_sz - 4
+            bsq.height = icon_sz - 4
+            bsq.radius_px = 1
+            bsq._pad = 0
+            bsq.fill_top = 0
+            bsq.fill_bottom = 0
+            bsq.border_color = fg
+            bsq.highlight_color = 0
+            _gfx_draw_bordered(surf_dst, &bsq)
+        end
+
+        // Centered title in Inter SemiBold
+        if (res.fonts as u64) ~= 0 and st.title_len > 0 then
+            local tppem: u32 = ((13 * sc) + 512) >> 10
+            local lm: font.LineMetrics
+            local asc: i32 = (tppem >> 6) as i32
+            local lh: i32 = asc + 4
+            if _gfx_line_metrics(res.fonts, font.FACE_SANS_SEMIBOLD as u32, tppem, &lm) == 0 then
+                asc = lm.ascent_px
+                if lm.line_h_px > 0 then lh = lm.line_h_px end
+            end
+            local dp: font.DrawParams
+            dp.face = font.FACE_SANS_SEMIBOLD as u32
+            dp.ppem_q6 = tppem
+            dp.x_q6 = 0
+            dp.base_y = ((hh - lh) >> 1) + asc
+            dp.fg_argb = fg
+            dp.flags = 0
+            dp.cell_w = 0
+            dp._pad = 0
+            local tw_q6: i32 = _gfx_measure_text(res.fonts, &dp, &st.title[0], st.title_len as u64)
+            local tw: i32 = (tw_q6 + 63) >> 6
+            local tx: i32 = (nw - tw) >> 1
+            local min_x: i32 = cx + btn_sz + 8
+            if tx < min_x then tx = min_x end
+            dp.x_q6 = tx << 6
+            blit.blit_set_clip(surf_dst, min_x, 0, mx - 8, hh)
+            _gfx_draw_text(res.fonts, surf_dst, &dp, &st.title[0], st.title_len as u64)
+            blit.blit_set_clip(surf_dst, 0, 0, nw, st.native_h)
+        end
+    end
+
+    function paint_row(st: *const State, surf_dst: *blit.BlitSurface, res: *const RenderResources, row: u32)
+        if row >= st.rows then return end
+        local ry: i32 = st.header_h_px + st.pad_y_px + ((row as i32) * st.cell_h_px)
+        local rh: i32 = st.cell_h_px
+        local cw: i32 = st.cell_w_px
+        local ox: i32 = st.pad_x_px
+
+        // Clear full horizontal row band (including side margins)
+        blit.fill_rect(surf_dst, 0, ry, st.native_w, rh, TERM_BG_DEFAULT)
+
+        local base: u32 = row * MAX_COLS
+        local accent_col: u32 = _gfx_accent_shade(st.accent, color.SHADE_500 as u32)
+
+        // Batch contiguous runs of identical (fg, bg, attr) for crisp LCD RGB monospace text!
+        local run_buf: [256]u8
+        local col: u32 = 0
+        while col < st.cols do
+            local c0: *const Cell = &st.cells[base + col]
+            local is_cur: bool = (st.cursor_visible ~= 0 and row == st.cursor_y and col == st.cursor_x)
+            local fg: u32 = c0.fg_argb
+            local bg: u32 = c0.bg_argb
+            local attr: u32 = c0.attr
+            if (attr & ATTR_DIM) ~= 0 then fg = dim_color(fg) end
+            if (attr & ATTR_INVERSE) ~= 0 then
+                local tmp: u32 = fg
+                fg = bg
+                bg = tmp
+            end
+            if is_cur and st.focused ~= 0 then
+                bg = accent_col
+                fg = 0xFFFFFFFF
+            end
+
+            local run_start: u32 = col
+            local run_bytes: u32 = 0
+            local run_cells: u32 = 0
+
+            while col < st.cols do
+                local cell_cur: bool = (st.cursor_visible ~= 0 and row == st.cursor_y and col == st.cursor_x)
+                if col > run_start and (cell_cur or is_cur) then break end
+                local cc: *const Cell = &st.cells[base + col]
+                local cfg: u32 = cc.fg_argb
+                local cbg: u32 = cc.bg_argb
+                local cattr: u32 = cc.attr
+                if (cattr & ATTR_DIM) ~= 0 then cfg = dim_color(cfg) end
+                if (cattr & ATTR_INVERSE) ~= 0 then
+                    local t: u32 = cfg
+                    cfg = cbg
+                    cbg = t
+                end
+                if cell_cur and st.focused ~= 0 then
+                    cbg = accent_col
+                    cfg = 0xFFFFFFFF
+                end
+                if col > run_start and (cfg ~= fg or cbg ~= bg or (cattr & ATTR_UNDERLINE) ~= (attr & ATTR_UNDERLINE)) then
+                    break
+                end
+                if run_bytes + 4 > 252 then break end
+                local cp: u32 = cc.codepoint
+                if cp < 32 then cp = 32 end
+                local enc_n: u32 = encode_utf8(cp, &run_buf[run_bytes])
+                if enc_n == 0 then
+                    run_buf[run_bytes] = '?' as u8
+                    enc_n = 1
+                end
+                run_bytes += enc_n
+                run_cells += 1
+                col += 1
+            end
+
+            local rx: i32 = ox + ((run_start as i32) * cw)
+            local rw: i32 = (run_cells as i32) * cw
+            if bg ~= TERM_BG_DEFAULT then
+                blit.fill_rect(surf_dst, rx, ry, rw, rh, bg)
+            end
+
+            if (res.fonts as u64) ~= 0 and run_bytes > 0 then
+                local dp: font.DrawParams
+                dp.face = font.FACE_MONO_REGULAR as u32
+                dp.ppem_q6 = st.mono_ppem_q6
+                dp.x_q6 = rx << 6
+                dp.base_y = ry + st.cell_ascent_px
+                dp.fg_argb = fg
+                dp.flags = (font.FLAG_LCD_RGB as u32) | (font.FLAG_MONO_GRID as u32)
+                dp.cell_w = cw
+                dp._pad = 0
+                _gfx_draw_text(res.fonts, surf_dst, &dp, &run_buf[0], run_bytes as u64)
+            end
+
+            if (attr & ATTR_UNDERLINE) ~= 0 then
+                local uh: i32 = _gfx_scale_min1(1, st.scale_q16)
+                blit.fill_rect(surf_dst, rx, ry + rh - uh, rw, uh, fg)
+            end
+
+            // Unfocused hollow cursor outline
+            if is_cur and st.focused == 0 then
+                local cbox: surf.RoundedBoxSpec
+                cbox.x = rx
+                cbox.y = ry
+                cbox.width = cw
+                cbox.height = rh
+                cbox.radius_px = 0
+                cbox._pad = 0
+                cbox.fill_top = 0
+                cbox.fill_bottom = 0
+                cbox.border_color = 0xFF9A9A9A
+                cbox.highlight_color = 0
+                _gfx_draw_bordered(surf_dst, &cbox)
+            end
+        end
+    end
+
+    export function needs_full_repaint(st: *const State): u32
+        return st.dirty_full
+    end
+
+    // Paints dirty regions into surf_dst and populates out_damage[0..15].
+    // Returns: -1 if nothing was dirty, 0 for full surface damage, or 1..16 inline DamageRect count.
+    export function render_frame(st: *State, surf_dst: *blit.BlitSurface, res: *const RenderResources, out_damage: *proto.DamageRect): i32
+        if st.dirty_full ~= 0 then
+            blit.fill_rect(surf_dst, 0, 0, st.native_w, st.native_h, TERM_BG_DEFAULT)
+            paint_header(st, surf_dst, res)
+            local r: u32 = 0
+            while r < st.rows do
+                paint_row(st, surf_dst, res, r)
+                st.dirty_rows[r] = 0
+                r += 1
+            end
+            st.dirty_full = 0
+            st.dirty_header = 0
+            return 0
+        end
+
+        local dmg_cnt: i32 = 0
+        local overflow: bool = false
+
+        if st.dirty_header ~= 0 then
+            paint_header(st, surf_dst, res)
+            st.dirty_header = 0
+            out_damage[0].x = 0
+            out_damage[0].y = 0
+            out_damage[0].width = st.native_w as u32
+            out_damage[0].height = st.header_h_px as u32
+            dmg_cnt = 1
+        end
+
+        // Coalesce contiguous dirty rows into minimal DamageRect bands!
+        local r: u32 = 0
+        while r < st.rows do
+            if st.dirty_rows[r] ~= 0 then
+                local band_start: u32 = r
+                while r < st.rows and st.dirty_rows[r] ~= 0 do
+                    paint_row(st, surf_dst, res, r)
+                    st.dirty_rows[r] = 0
+                    r += 1
+                end
+                local band_rows: u32 = r - band_start
+                if dmg_cnt < (proto.MAX_DAMAGE_RECTS as i32) then
+                    local by: i32 = st.header_h_px + st.pad_y_px + ((band_start as i32) * st.cell_h_px)
+                    local bh: i32 = (band_rows as i32) * st.cell_h_px
+                    if by + bh > st.native_h then bh = st.native_h - by end
+                    if bh > 0 then
+                        out_damage[dmg_cnt].x = 0
+                        out_damage[dmg_cnt].y = by as u32
+                        out_damage[dmg_cnt].width = st.native_w as u32
+                        out_damage[dmg_cnt].height = bh as u32
+                        dmg_cnt += 1
+                    end
+                else
+                    overflow = true
+                end
+            else
+                r += 1
+            end
+        end
+
+        if overflow then return 0 end
+        if dmg_cnt == 0 then return -1 end
+        return dmg_cnt
+    end
+
+end

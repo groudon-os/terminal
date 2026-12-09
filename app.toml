@@ -1,0 +1,8 @@
+name = "Terminal"
+identifier = "groudon.terminal"
+summary = "Command-line terminal"
+category = "System"
+runtime = "gex"
+entry = "main.gex"
+icon = "icon.gvec"
+permissions = ["console_stream"]
