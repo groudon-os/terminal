@@ -7,6 +7,7 @@ import "std/gfx/blit.asm" as blit
 import "user/lib/gfx/math.asm" as math
 import "user/lib/gfx/color.asm" as color
 import "user/lib/gfx/surface.asm" as surf
+import "user/lib/gfx/blur_shadow.asm" as effects
 import "user/lib/gfx/font.asm" as font
 import "user/lib/gfx/vector.asm" as vec
 import "user/lib/rayquaza/protocol.asm" as proto
@@ -19,6 +20,7 @@ extern "asm" function _gfx_div_u64(num: u64, den: u64): u64
 extern "asm" function _gfx_accent_shade(accent_id: u32, shade_idx: u32): u32
 extern "asm" function _gfx_draw_rounded(s: *blit.BlitSurface, spec: *surf.RoundedBoxSpec)
 extern "asm" function _gfx_draw_bordered(s: *blit.BlitSurface, spec: *surf.RoundedBoxSpec)
+extern "asm" function _gfx_draw_shadow(s: *blit.BlitSurface, spec: *effects.ShadowSpec)
 extern "asm" function _gfx_line_metrics(svc: *font.Service, face: u32, ppem_q6: u32, out_m: *font.LineMetrics): u64
 extern "asm" function _gfx_measure_text(svc: *font.Service, params: *font.DrawParams, ptr: *const u8, len: u64): i32
 extern "asm" function _gfx_draw_text(svc: *font.Service, s: *blit.BlitSurface, params: *font.DrawParams, ptr: *const u8, len: u64): i32
@@ -57,6 +59,12 @@ contract _gfx_draw_rounded
     stack_net 0
 end
 contract _gfx_draw_bordered
+    inputs    abi.arg0, abi.arg1
+    outputs   none
+    clobbers  abi.volatile_gp, flags
+    stack_net 0
+end
+contract _gfx_draw_shadow
     inputs    abi.arg0, abi.arg1
     outputs   none
     clobbers  abi.volatile_gp, flags
@@ -263,6 +271,7 @@ export struct TabState
     parser:          vt.VtParser
     cells:           *Cell
     scrollback:      *Cell
+    alt_cells:       *Cell
     buf_id:          u32
     is_shell:        u32
     cursor_x:        u32
@@ -281,6 +290,17 @@ export struct TabState
     saved_bg:        u32
     saved_attr:      u32
     g0_dec_special:  u32
+    // Alternate screen & DEC private modes (?1h/l, ?47/?1047/?1049, ?2004h/l)
+    alt_active:      u32
+    alt_saved_x:     u32
+    alt_saved_y:     u32
+    alt_saved_fg:    u32
+    alt_saved_bg:    u32
+    alt_saved_attr:  u32
+    alt_saved_top:   u32
+    alt_saved_bot:   u32
+    decckm:          u32
+    bracketed_paste: u32
     sb_head:         u32
     sb_count:        u32
     scroll_offset:   u32
@@ -295,65 +315,75 @@ export struct TabState
 end
 
 export struct State
-    all_cells:       *Cell
-    all_scrollback:  *Cell
-    tabs:            [4]TabState
-    tab_count:       u32
-    active_tab:      u32
-    next_tab_num:    u32
-    log_w:           i32
-    log_h:           i32
-    native_w:        i32
-    native_h:        i32
-    scale_q16:       u32
-    theme:           u32
-    accent:          u32
-    scheme:          u32
-    font_pt:         u32
-    focused:         u32
-    maximized:       u32
-    cols:            u32
-    rows:            u32
-    header_h_px:     i32
-    search_h_px:     i32
-    pad_x_px:        i32
-    pad_y_px:        i32
-    cell_w_px:       i32
-    cell_h_px:       i32
-    cell_ascent_px:  i32
-    mono_ppem_q6:    u32
-    dirty_full:      u32
-    dirty_header:    u32
-    title_changed:   u32
-    title_len:       u32
-    desired_cursor:  u32
-    last_click_ns:   u64
-    last_click_x:    i32
-    last_click_y:    i32
-    body_click_ns:   u64
-    body_click_line: i32
-    body_click_col:  i32
-    chrome_hover:    u8
-    chrome_press:    u8
-    chrome_inside:   u8
-    _pad0:           u8
+    all_cells:        *Cell
+    all_scrollback:   *Cell
+    all_alt_cells:    *Cell
+    tabs:             [4]TabState
+    tab_count:        u32
+    active_tab:       u32
+    next_tab_num:     u32
+    log_w:            i32
+    log_h:            i32
+    native_w:         i32
+    native_h:         i32
+    scale_q16:        u32
+    theme:            u32
+    accent:           u32
+    scheme:           u32
+    font_pt:          u32
+    focused:          u32
+    maximized:        u32
+    cols:             u32
+    rows:             u32
+    header_h_px:      i32
+    search_h_px:      i32
+    pad_x_px:         i32
+    pad_y_px:         i32
+    cell_w_px:        i32
+    cell_h_px:        i32
+    cell_ascent_px:   i32
+    mono_ppem_q6:     u32
+    dirty_full:       u32
+    dirty_header:     u32
+    title_changed:    u32
+    title_len:        u32
+    desired_cursor:   u32
+    last_click_ns:    u64
+    last_click_x:     i32
+    last_click_y:     i32
+    body_click_ns:    u64
+    body_click_line:  i32
+    body_click_col:   i32
+    body_click_count: u32
+    // Interactive overlay scrollbar drag state
+    sb_dragging:      u32
+    sb_drag_offset_y: i32
+    chrome_hover:     u8
+    chrome_press:     u8
+    chrome_inside:    u8
+    _pad0:            u8
     // Context menu
-    ctx_open:        u32
-    ctx_x:           i32
-    ctx_y:           i32
-    ctx_hover:       i32
+    ctx_open:         u32
+    ctx_x:            i32
+    ctx_y:            i32
+    ctx_hover:        i32
     // Theme / Font size menu
-    menu_open:       u32
-    menu_hover:      i32
+    menu_open:        u32
+    menu_hover:       i32
     // Inline search bar
-    search_open:     u32
-    search_len:      u32
-    search_matches:  u32
-    search_cur_line: i32
-    search_cur_col:  i32
-    search_query:    [48]u8
-    dirty_rows:      [64]u8
-    title:           [48]u8
+    search_open:      u32
+    search_focused:   u32
+    search_len:       u32
+    search_matches:   u32
+    search_cur_idx:   u32
+    search_cur_line:  i32
+    search_cur_col:   i32
+    search_query:     [48]u8
+    // Pending VT responses (e.g. DSR CSI 6n -> ESC[row;colR)
+    reply_len:        u32
+    reply_buf:        [64]u8
+    dirty_rows:       [64]u8
+    title:            [48]u8
 end
 
 region text
@@ -392,6 +422,14 @@ _gfx_draw_bordered:
     do
         frame save abi.lr, align 16
             invoke surf.draw_bordered_box
+        end
+        ret
+    end
+align 4
+_gfx_draw_shadow:
+    do
+        frame save abi.lr, align 16
+            invoke effects.draw_elevation_shadow
         end
         ret
     end
@@ -721,7 +759,7 @@ _gfx_vec_render:
         local count: u32 = lines
         local span: u32 = (bottom - top) + 1
         if count == 0 then count = 1 end
-        local capture_sb: bool = (top == 0 and bottom + 1 == st.rows)
+        local capture_sb: bool = (tab.alt_active == 0 and top == 0 and bottom + 1 == st.rows)
         if count >= span then
             if capture_sb then
                 local k: u32 = 0
@@ -834,6 +872,7 @@ _gfx_vec_render:
         tab.is_shell = is_shell
         tab.cells = &st.all_cells[buf_id * MAX_CELLS]
         tab.scrollback = &st.all_scrollback[buf_id * SCROLLBACK_CELLS]
+        tab.alt_cells = &st.all_alt_cells[buf_id * MAX_CELLS]
         tab.cursor_x = 0
         tab.cursor_y = 0
         tab.saved_x = 0
@@ -850,6 +889,16 @@ _gfx_vec_render:
         tab.saved_bg = COLOR_DEFAULT
         tab.saved_attr = 0
         tab.g0_dec_special = 0
+        tab.alt_active = 0
+        tab.alt_saved_x = 0
+        tab.alt_saved_y = 0
+        tab.alt_saved_fg = COLOR_DEFAULT
+        tab.alt_saved_bg = COLOR_DEFAULT
+        tab.alt_saved_attr = 0
+        tab.alt_saved_top = 0
+        tab.alt_saved_bot = st.rows - 1
+        tab.decckm = 0
+        tab.bracketed_paste = 0
         tab.sb_head = 0
         tab.sb_count = 0
         tab.scroll_offset = 0
@@ -885,9 +934,10 @@ _gfx_vec_render:
     // Lifecycle, Tab Management & Configure
     // ========================================================================
 
-    export function init(st: *State, all_cells: *Cell, all_scrollback: *Cell)
+    export function init(st: *State, all_cells: *Cell, all_scrollback: *Cell, all_alt_cells: *Cell)
         st.all_cells = all_cells
         st.all_scrollback = all_scrollback
+        st.all_alt_cells = all_alt_cells
         st.tab_count = 1
         st.active_tab = 0
         st.next_tab_num = 2
@@ -922,6 +972,9 @@ _gfx_vec_render:
         st.body_click_ns = 0
         st.body_click_line = 0
         st.body_click_col = 0
+        st.body_click_count = 0
+        st.sb_dragging = 0
+        st.sb_drag_offset_y = 0
         st.chrome_hover = CHROME_NONE
         st.chrome_press = CHROME_NONE
         st.chrome_inside = 0
@@ -932,11 +985,15 @@ _gfx_vec_render:
         st.menu_open = 0
         st.menu_hover = -1
         st.search_open = 0
+        st.search_focused = 0
         st.search_len = 0
         st.search_matches = 0
+        st.search_cur_idx = 0
         st.search_cur_line = -1
         st.search_cur_col = -1
         st.search_query[0] = 0
+        st.reply_len = 0
+        st.reply_buf[0] = 0
 
         init_tab(st, &st.tabs[0], 0, 1, 1)
         sync_window_title(st)
@@ -944,6 +1001,23 @@ _gfx_vec_render:
 
     export function active_tab_is_shell(st: *const State): u32
         return st.tabs[st.active_tab].is_shell
+    end
+
+    export function active_tab_bracketed_paste(st: *const State): u32
+        return st.tabs[st.active_tab].bracketed_paste
+    end
+
+    export function take_reply(st: *State, out_buf: *u8, cap: u32): u32
+        local n: u32 = st.reply_len
+        if n == 0 or cap == 0 then return 0 end
+        if n > cap then n = cap end
+        local i: u32 = 0
+        while i < n do
+            out_buf[i] = st.reply_buf[i]
+            i += 1
+        end
+        st.reply_len = 0
+        return n
     end
 
     export function desired_cursor(st: *const State): u32
@@ -1065,6 +1139,7 @@ _gfx_vec_render:
     function switch_tab(st: *State, idx: u32)
         if idx >= st.tab_count then return end
         st.active_tab = idx
+        st.sb_dragging = 0
         st.ctx_open = 0
         st.menu_open = 0
         st.dirty_full = 1
@@ -1212,20 +1287,147 @@ _gfx_vec_render:
         end
     end
 
+    function enter_alt_screen(st: *State, tab: *TabState, is_active: bool, save_cursor: bool, do_clear: bool)
+        if save_cursor then
+            tab.alt_saved_x = tab.cursor_x
+            tab.alt_saved_y = tab.cursor_y
+            tab.alt_saved_fg = tab.cur_fg
+            tab.alt_saved_bg = tab.cur_bg
+            tab.alt_saved_attr = tab.cur_attr
+            tab.saved_x = tab.cursor_x
+            tab.saved_y = tab.cursor_y
+            tab.saved_fg = tab.cur_fg
+            tab.saved_bg = tab.cur_bg
+            tab.saved_attr = tab.cur_attr
+        end
+        if tab.alt_active == 0 then
+            if (tab.alt_cells as u64) ~= 0 then
+                local i: u32 = 0
+                while i < MAX_CELLS do
+                    tab.alt_cells[i] = tab.cells[i]
+                    i += 1
+                end
+            end
+            tab.alt_saved_top = tab.scroll_top
+            tab.alt_saved_bot = tab.scroll_bottom
+            tab.alt_active = 1
+            tab.scroll_offset = 0
+            tab.sel_active = 0
+            tab.scroll_top = 0
+            tab.scroll_bottom = st.rows - 1
+            if do_clear then
+                clear_tab_screen(st, tab, is_active)
+                tab.cursor_x = 0
+                tab.cursor_y = 0
+                tab.wrap_pending = 0
+            end
+            if is_active then st.dirty_full = 1 end
+        end
+    end
+
+    function leave_alt_screen(st: *State, tab: *TabState, is_active: bool, restore_cursor: bool)
+        if tab.alt_active ~= 0 then
+            if (tab.alt_cells as u64) ~= 0 then
+                local i: u32 = 0
+                while i < MAX_CELLS do
+                    tab.cells[i] = tab.alt_cells[i]
+                    i += 1
+                end
+            end
+            tab.alt_active = 0
+            tab.scroll_top = tab.alt_saved_top
+            tab.scroll_bottom = tab.alt_saved_bot
+            if tab.scroll_bottom >= st.rows then tab.scroll_bottom = st.rows - 1 end
+            if tab.scroll_top >= tab.scroll_bottom then
+                tab.scroll_top = 0
+                tab.scroll_bottom = st.rows - 1
+            end
+            tab.sel_active = 0
+            if is_active then st.dirty_full = 1 end
+        end
+        if restore_cursor then
+            tab.cursor_x = tab.alt_saved_x
+            tab.cursor_y = tab.alt_saved_y
+            tab.cur_fg = tab.alt_saved_fg
+            tab.cur_bg = tab.alt_saved_bg
+            tab.cur_attr = tab.alt_saved_attr
+            if tab.cursor_x >= st.cols then tab.cursor_x = st.cols - 1 end
+            if tab.cursor_y >= st.rows then tab.cursor_y = st.rows - 1 end
+            tab.wrap_pending = 0
+        end
+    end
+
+    function queue_reply_bytes(st: *State, src: *const u8, slen: u32)
+        local p: u32 = st.reply_len
+        local i: u32 = 0
+        while i < slen and p < 63 do
+            st.reply_buf[p] = src[i]
+            p += 1
+            i += 1
+        end
+        st.reply_buf[p] = 0
+        st.reply_len = p
+    end
+
     function handle_csi(st: *State, tab: *TabState, is_active: bool, ev: *const vt.VtEvent)
         local fb: u8 = ev.final_byte
         local p0: u32 = ev.params[0] as u32
         local p1: u32 = ev.params[1] as u32
 
         if ev.priv == ('?' as u8) then
-            if p0 == 25 then
-                if fb == ('h' as u8) then
-                    tab.cursor_visible = 1
+            local set_mode: bool = (fb == ('h' as u8))
+            local rst_mode: bool = (fb == ('l' as u8))
+            if not set_mode and not rst_mode then return end
+            local np: u32 = ev.nparams as u32
+            if np == 0 then np = 1 end
+            if np > (vt.VT_MAX_PARAMS as u32) then np = vt.VT_MAX_PARAMS as u32 end
+            local pi: u32 = 0
+            while pi < np do
+                local mode: u32 = ev.params[pi] as u32
+                if mode == 1 then
+                    if set_mode then tab.decckm = 1 else tab.decckm = 0 end
+                elseif mode == 25 then
+                    if set_mode then tab.cursor_visible = 1 else tab.cursor_visible = 0 end
                     if is_active then mark_row_dirty(st, tab.cursor_y) end
-                elseif fb == ('l' as u8) then
-                    tab.cursor_visible = 0
-                    if is_active then mark_row_dirty(st, tab.cursor_y) end
+                elseif mode == 47 then
+                    if set_mode then
+                        enter_alt_screen(st, tab, is_active, false, false)
+                    else
+                        leave_alt_screen(st, tab, is_active, false)
+                    end
+                elseif mode == 1047 then
+                    if set_mode then
+                        enter_alt_screen(st, tab, is_active, false, true)
+                    else
+                        leave_alt_screen(st, tab, is_active, false)
+                    end
+                elseif mode == 1048 then
+                    if set_mode then
+                        tab.alt_saved_x = tab.cursor_x
+                        tab.alt_saved_y = tab.cursor_y
+                        tab.alt_saved_fg = tab.cur_fg
+                        tab.alt_saved_bg = tab.cur_bg
+                        tab.alt_saved_attr = tab.cur_attr
+                    else
+                        tab.cursor_x = tab.alt_saved_x
+                        tab.cursor_y = tab.alt_saved_y
+                        tab.cur_fg = tab.alt_saved_fg
+                        tab.cur_bg = tab.alt_saved_bg
+                        tab.cur_attr = tab.alt_saved_attr
+                        if tab.cursor_x >= st.cols then tab.cursor_x = st.cols - 1 end
+                        if tab.cursor_y >= st.rows then tab.cursor_y = st.rows - 1 end
+                        tab.wrap_pending = 0
+                    end
+                elseif mode == 1049 then
+                    if set_mode then
+                        enter_alt_screen(st, tab, is_active, true, true)
+                    else
+                        leave_alt_screen(st, tab, is_active, true)
+                    end
+                elseif mode == 2004 then
+                    if set_mode then tab.bracketed_paste = 1 else tab.bracketed_paste = 0 end
                 end
+                pi += 1
             end
             return
         end
@@ -1391,6 +1593,31 @@ _gfx_vec_render:
             if tab.cursor_x >= st.cols then tab.cursor_x = st.cols - 1 end
             if tab.cursor_y >= st.rows then tab.cursor_y = st.rows - 1 end
             tab.wrap_pending = 0
+        elseif fb == ('n' as u8) then
+            // DSR (Device Status Report): CSI 6n -> ESC[row;colR, CSI 5n -> ESC[0n
+            if p0 == 6 then
+                local rbuf: [24]u8
+                rbuf[0] = 0x1B
+                rbuf[1] = '[' as u8
+                local rp: u32 = append_u32(&rbuf[0], 2, 22, tab.cursor_y + 1)
+                if rp < 22 then
+                    rbuf[rp] = ';' as u8
+                    rp += 1
+                end
+                rp = append_u32(&rbuf[0], rp, 22, tab.cursor_x + 1)
+                if rp < 23 then
+                    rbuf[rp] = 'R' as u8
+                    rp += 1
+                end
+                queue_reply_bytes(st, &rbuf[0], rp)
+            elseif p0 == 5 then
+                local ok_r: [4]u8
+                ok_r[0] = 0x1B
+                ok_r[1] = '[' as u8
+                ok_r[2] = '0' as u8
+                ok_r[3] = 'n' as u8
+                queue_reply_bytes(st, &ok_r[0], 4)
+            end
         end
     end
 
@@ -1505,6 +1732,9 @@ _gfx_vec_render:
                         tab.cur_bg = COLOR_DEFAULT
                         tab.cur_attr = 0
                         tab.g0_dec_special = 0
+                        tab.alt_active = 0
+                        tab.decckm = 0
+                        tab.bracketed_paste = 0
                         tab.cursor_x = 0
                         tab.cursor_y = 0
                         tab.wrap_pending = 0
@@ -1743,6 +1973,7 @@ _gfx_vec_render:
         // dir: 0 = recompute count & find first/nearest, +1 = next, -1 = prev
         local tab: *TabState = &st.tabs[st.active_tab]
         st.search_matches = 0
+        st.search_cur_idx = 0
         if st.search_len == 0 then
             st.search_cur_line = -1
             st.search_cur_col = -1
@@ -1752,12 +1983,16 @@ _gfx_vec_render:
         local total_v: u32 = tab.sb_count + st.rows
         local first_l: i32 = -1
         local first_c: i32 = -1
+        local first_idx: u32 = 0
         local last_l: i32 = -1
         local last_c: i32 = -1
+        local last_idx: u32 = 0
         local next_l: i32 = -1
         local next_c: i32 = -1
+        local next_idx: u32 = 0
         local prev_l: i32 = -1
         local prev_c: i32 = -1
+        local prev_idx: u32 = 0
 
         local vl: u32 = 0
         while vl < total_v do
@@ -1765,22 +2000,27 @@ _gfx_vec_render:
             while col + st.search_len <= st.cols do
                 if match_at_cell(st, tab, vl, col) then
                     st.search_matches += 1
+                    local cur_i: u32 = st.search_matches
                     local il: i32 = vl as i32
                     local ic: i32 = col as i32
                     if first_l < 0 then
                         first_l = il
                         first_c = ic
+                        first_idx = cur_i
                     end
                     last_l = il
                     last_c = ic
+                    last_idx = cur_i
                     if st.search_cur_line >= 0 then
                         if next_l < 0 and (il > st.search_cur_line or (il == st.search_cur_line and ic > st.search_cur_col)) then
                             next_l = il
                             next_c = ic
+                            next_idx = cur_i
                         end
                         if il < st.search_cur_line or (il == st.search_cur_line and ic < st.search_cur_col) then
                             prev_l = il
                             prev_c = ic
+                            prev_idx = cur_i
                         end
                     end
                 end
@@ -1792,25 +2032,31 @@ _gfx_vec_render:
         if st.search_matches == 0 then
             st.search_cur_line = -1
             st.search_cur_col = -1
+            st.search_cur_idx = 0
         elseif dir > 0 then
             if next_l >= 0 then
                 st.search_cur_line = next_l
                 st.search_cur_col = next_c
+                st.search_cur_idx = next_idx
             else
                 st.search_cur_line = first_l
                 st.search_cur_col = first_c
+                st.search_cur_idx = first_idx
             end
         elseif dir < 0 then
             if prev_l >= 0 then
                 st.search_cur_line = prev_l
                 st.search_cur_col = prev_c
+                st.search_cur_idx = prev_idx
             else
                 st.search_cur_line = last_l
                 st.search_cur_col = last_c
+                st.search_cur_idx = last_idx
             end
         else
             st.search_cur_line = last_l
             st.search_cur_col = last_c
+            st.search_cur_idx = last_idx
         end
 
         if st.search_cur_line >= 0 then
@@ -1845,8 +2091,9 @@ _gfx_vec_render:
                 out.action = ACTION_REPAINT
                 return
             end
-            if st.search_open ~= 0 then
+            if st.search_open ~= 0 and st.search_focused ~= 0 then
                 st.search_open = 0
+                st.search_focused = 0
                 st.dirty_full = 1
                 out.action = ACTION_RECONFIG_METRICS
                 return
@@ -1874,15 +2121,25 @@ _gfx_vec_render:
                 out.action = ACTION_CLIPBOARD_PASTE
                 return
             elseif hid == HID_KEY_F then
-                if st.search_open ~= 0 then
+                if st.search_open ~= 0 and st.search_focused ~= 0 then
                     st.search_open = 0
-                else
-                    st.search_open = 1
+                    st.search_focused = 0
+                    st.dirty_full = 1
+                    out.action = ACTION_RECONFIG_METRICS
+                elseif st.search_open ~= 0 then
+                    st.search_focused = 1
                     st.ctx_open = 0
                     st.menu_open = 0
+                    st.dirty_full = 1
+                    out.action = ACTION_REPAINT
+                else
+                    st.search_open = 1
+                    st.search_focused = 1
+                    st.ctx_open = 0
+                    st.menu_open = 0
+                    st.dirty_full = 1
+                    out.action = ACTION_RECONFIG_METRICS
                 end
-                st.dirty_full = 1
-                out.action = ACTION_RECONFIG_METRICS
                 return
             end
         end
@@ -1926,8 +2183,8 @@ _gfx_vec_render:
             end
         end
 
-        // Scrollback paging: Shift+PageUp / Shift+PageDown
-        if has_shift and (not has_ctrl) then
+        // Scrollback paging: Shift+PageUp / Shift+PageDown (primary screen only)
+        if has_shift and (not has_ctrl) and tab.alt_active == 0 then
             if hid == HID_PAGE_UP then
                 local step: u32 = st.rows
                 if step > 2 then step -= 2 end
@@ -1946,8 +2203,8 @@ _gfx_vec_render:
             end
         end
 
-        // 3. Inline Search Bar input when open
-        if st.search_open ~= 0 then
+        // 3. Inline Search Bar input when open & focused
+        if st.search_open ~= 0 and st.search_focused ~= 0 then
             if hid == HID_ENTER or hid == HID_KP_ENTER then
                 if has_shift then run_search(st, -1) else run_search(st, 1) end
                 out.action = ACTION_REPAINT
@@ -1987,7 +2244,7 @@ _gfx_vec_render:
             st.dirty_full = 1
         end
 
-        local nbytes: u32 = translate_key(hid, ev.utf32, mods, ev.key_flags, out_buf)
+        local nbytes: u32 = translate_key_mode(hid, ev.utf32, mods, ev.key_flags, tab.decckm, out_buf)
         if nbytes > 0 then
             out.action = ACTION_SEND_KEY
             out.aux = nbytes
@@ -1996,7 +2253,7 @@ _gfx_vec_render:
         end
     end
 
-    export function translate_key(hid_code: u32, utf32: u32, modifiers: u32, key_flags: u32, out_buf: *u8): u32
+    function translate_key_mode(hid_code: u32, utf32: u32, modifiers: u32, key_flags: u32, decckm: u32, out_buf: *u8): u32
         if (key_flags & ((devt.KEY_DOWN as u32) | (devt.KEY_REPEAT as u32))) == 0 then
             return 0
         end
@@ -2015,6 +2272,8 @@ _gfx_vec_render:
                 return 1
             end
         end
+        local csi_or_ss3: u8 = '[' as u8
+        if decckm ~= 0 then csi_or_ss3 = 'O' as u8 end
         if hid_code == HID_ENTER or hid_code == HID_KP_ENTER then
             out_buf[0] = 0x0D
             return 1
@@ -2029,32 +2288,32 @@ _gfx_vec_render:
             return 1
         elseif hid_code == HID_UP then
             out_buf[0] = 0x1B
-            out_buf[1] = '[' as u8
+            out_buf[1] = csi_or_ss3
             out_buf[2] = 'A' as u8
             return 3
         elseif hid_code == HID_DOWN then
             out_buf[0] = 0x1B
-            out_buf[1] = '[' as u8
+            out_buf[1] = csi_or_ss3
             out_buf[2] = 'B' as u8
             return 3
         elseif hid_code == HID_RIGHT then
             out_buf[0] = 0x1B
-            out_buf[1] = '[' as u8
+            out_buf[1] = csi_or_ss3
             out_buf[2] = 'C' as u8
             return 3
         elseif hid_code == HID_LEFT then
             out_buf[0] = 0x1B
-            out_buf[1] = '[' as u8
+            out_buf[1] = csi_or_ss3
             out_buf[2] = 'D' as u8
             return 3
         elseif hid_code == HID_HOME then
             out_buf[0] = 0x1B
-            out_buf[1] = '[' as u8
+            out_buf[1] = csi_or_ss3
             out_buf[2] = 'H' as u8
             return 3
         elseif hid_code == HID_END then
             out_buf[0] = 0x1B
-            out_buf[1] = '[' as u8
+            out_buf[1] = csi_or_ss3
             out_buf[2] = 'F' as u8
             return 3
         elseif hid_code == HID_DELETE then
@@ -2080,6 +2339,10 @@ _gfx_vec_render:
             return encode_utf8(utf32, out_buf)
         end
         return 0
+    end
+
+    export function translate_key(hid_code: u32, utf32: u32, modifiers: u32, key_flags: u32, out_buf: *u8): u32
+        return translate_key_mode(hid_code, utf32, modifiers, key_flags, 0, out_buf)
     end
 
     // ========================================================================
@@ -2206,6 +2469,59 @@ _gfx_vec_render:
         return _gfx_div_u64(ry as u64, CTX_ROW_H_PT as u64) as i32
     end
 
+    function scrollbar_geom(st: *const State, out_top: *i32, out_track_h: *i32, out_thumb_y: *i32, out_thumb_h: *i32): bool
+        local tab: *const TabState = &st.tabs[st.active_tab]
+        if tab.alt_active ~= 0 or (tab.sb_count == 0 and tab.scroll_offset == 0) then
+            return false
+        end
+        local sc: u32 = st.scale_q16
+        local top_px: i32 = viewport_top_px(st) + _gfx_scale_q16(4, sc)
+        local track_h: i32 = st.native_h - top_px - _gfx_scale_q16(4, sc)
+        if track_h < 32 then return false end
+
+        local total: u64 = (tab.sb_count + st.rows) as u64
+        local thumb_h: i32 = _gfx_div_u64((track_h as u64) * (st.rows as u64), total) as i32
+        local min_h: i32 = _gfx_scale_min1(24, sc)
+        if thumb_h < min_h then thumb_h = min_h end
+        if thumb_h > track_h then thumb_h = track_h end
+
+        local travel: i32 = track_h - thumb_h
+        local top_pos: u64 = (tab.sb_count - tab.scroll_offset) as u64
+        local thumb_y: i32 = top_px
+        if tab.sb_count > 0 then
+            thumb_y = top_px + (_gfx_div_u64((travel as u64) * top_pos, tab.sb_count as u64) as i32)
+        end
+        out_top[0] = top_px
+        out_track_h[0] = track_h
+        out_thumb_y[0] = thumb_y
+        out_thumb_h[0] = thumb_h
+        return true
+    end
+
+    function scrollbar_drag_to(st: *State, py: i32): bool
+        local tab: *TabState = &st.tabs[st.active_tab]
+        local top_px: i32 = 0
+        local track_h: i32 = 0
+        local thumb_y: i32 = 0
+        local thumb_h: i32 = 0
+        if not scrollbar_geom(st, &top_px, &track_h, &thumb_y, &thumb_h) then return false end
+        local travel: i32 = track_h - thumb_h
+        if travel <= 0 or tab.sb_count == 0 then return false end
+        local ny: i32 = py - st.sb_drag_offset_y
+        if ny < top_px then ny = top_px end
+        if ny > top_px + travel then ny = top_px + travel end
+        local rel: u64 = (ny - top_px) as u64
+        local top_pos: u32 = _gfx_div_u64(rel * (tab.sb_count as u64) + ((travel as u64) >> 1), travel as u64) as u32
+        if top_pos > tab.sb_count then top_pos = tab.sb_count end
+        local new_off: u32 = tab.sb_count - top_pos
+        if new_off ~= tab.scroll_offset then
+            tab.scroll_offset = new_off
+            st.dirty_full = 1
+            return true
+        end
+        return false
+    end
+
     export function on_pointer(st: *State, ev: *const proto.PointerEvent, now_ns: u64, out: *PointerOutcome)
         local kind: u32 = ev.kind
         local button: u32 = ev.button
@@ -2226,8 +2542,9 @@ _gfx_vec_render:
             return
         end
 
-        // Mouse wheel -> smooth 512-line scrollback!
+        // Mouse wheel -> smooth 512-line scrollback (primary screen only)!
         if kind == (proto.POINTER_SCROLL as u32) then
+            if tab.alt_active ~= 0 then return end
             local dy: i32 = ev.scroll_y
             if dy < 0 then
                 tab.scroll_offset += 3
@@ -2244,7 +2561,8 @@ _gfx_vec_render:
 
         // Cursor shape update
         local top_pt: i32 = viewport_top_pt(st)
-        if st.ctx_open ~= 0 or st.menu_open ~= 0 or ly < top_pt then
+        local in_sb_zone: bool = (tab.alt_active == 0 and tab.sb_count > 0 and lx >= st.log_w - 14 and ly >= top_pt and ly < st.log_h)
+        if st.ctx_open ~= 0 or st.menu_open ~= 0 or st.sb_dragging ~= 0 or in_sb_zone or ly < top_pt then
             st.desired_cursor = proto.CURSOR_DEFAULT as u32
         else
             st.desired_cursor = proto.CURSOR_TEXT as u32
@@ -2252,6 +2570,13 @@ _gfx_vec_render:
 
         local btn: u8 = hit_header_button(st, lx, ly)
         if kind == (proto.POINTER_MOVE as u32) or kind == (proto.POINTER_ENTER as u32) then
+            if st.sb_dragging ~= 0 then
+                local py: i32 = _gfx_scale_q16(ly, st.scale_q16)
+                if scrollbar_drag_to(st, py) then
+                    out.action = ACTION_REPAINT
+                end
+                return
+            end
             if tab.sel_dragging ~= 0 then
                 local vl: i32 = 0
                 local col: i32 = 0
@@ -2445,10 +2770,11 @@ _gfx_vec_render:
                 return
             end
 
-            // 6. Search bar buttons
+            // 6. Search bar buttons & input focus
             if st.search_open ~= 0 and ly >= HEADER_HEIGHT_PT and ly < top_pt then
                 if lx >= st.log_w - 30 and lx < st.log_w - 6 then
                     st.search_open = 0
+                    st.search_focused = 0
                     st.dirty_full = 1
                     out.action = ACTION_RECONFIG_METRICS
                     return
@@ -2460,18 +2786,72 @@ _gfx_vec_render:
                     run_search(st, -1)
                     out.action = ACTION_REPAINT
                     return
+                else
+                    st.search_focused = 1
+                    st.dirty_full = 1
+                    out.action = ACTION_REPAINT
+                    return
                 end
-                return
             end
 
-            // 7. Terminal body click-drag / double-click word selection
+            // 6b. Interactive right-edge overlay scrollbar click / drag
+            if in_sb_zone then
+                local top_px: i32 = 0
+                local track_h: i32 = 0
+                local thumb_y: i32 = 0
+                local thumb_h: i32 = 0
+                if scrollbar_geom(st, &top_px, &track_h, &thumb_y, &thumb_h) then
+                    local py: i32 = _gfx_scale_q16(ly, st.scale_q16)
+                    if py >= thumb_y and py < thumb_y + thumb_h then
+                        st.sb_drag_offset_y = py - thumb_y
+                    else
+                        st.sb_drag_offset_y = thumb_h >> 1
+                        scrollbar_drag_to(st, py)
+                    end
+                    st.sb_dragging = 1
+                    tab.sel_dragging = 0
+                    st.dirty_full = 1
+                    out.action = ACTION_REPAINT
+                    return
+                end
+            end
+
+            // 7. Terminal body click-drag / double-click word / triple-click line selection
             if ly >= top_pt then
+                local focus_changed: bool = false
+                if st.search_open ~= 0 and st.search_focused ~= 0 then
+                    st.search_focused = 0
+                    st.dirty_full = 1
+                    focus_changed = true
+                end
                 local vl: i32 = 0
                 local col: i32 = 0
                 pointer_to_cell(st, lx, ly, &vl, &col)
-                if st.body_click_ns ~= 0 and now_ns >= st.body_click_ns and (now_ns - st.body_click_ns) <= DOUBLE_CLICK_NS and vl == st.body_click_line and col == st.body_click_col then
+                local col_diff: i32 = col - st.body_click_col
+                if col_diff < 0 then col_diff = -col_diff end
+                if st.body_click_ns ~= 0 and now_ns >= st.body_click_ns and (now_ns - st.body_click_ns) <= DOUBLE_CLICK_NS and vl == st.body_click_line and col_diff <= 1 then
+                    st.body_click_count += 1
+                    if st.body_click_count > 3 then st.body_click_count = 1 end
+                else
+                    st.body_click_count = 1
+                end
+                st.body_click_ns = now_ns
+                st.body_click_line = vl
+                st.body_click_col = col
+
+                if st.body_click_count == 3 then
+                    // Triple-click: select entire line!
+                    tab.sel_anchor_line = vl
+                    tab.sel_anchor_col = 0
+                    tab.sel_end_line = vl
+                    tab.sel_end_col = (st.cols as i32) - 1
+                    tab.sel_active = 1
+                    tab.sel_dragging = 0
+                    st.dirty_full = 1
+                    out.action = ACTION_REPAINT
+                    return
+                elseif st.body_click_count == 2 then
                     // Double-click: expand to word boundaries!
-                    st.body_click_ns = 0
                     local c0: i32 = col
                     local c1: i32 = col
                     while c0 > 0 do
@@ -2494,9 +2874,6 @@ _gfx_vec_render:
                     out.action = ACTION_REPAINT
                     return
                 end
-                st.body_click_ns = now_ns
-                st.body_click_line = vl
-                st.body_click_col = col
                 tab.sel_anchor_line = vl
                 tab.sel_anchor_col = col
                 tab.sel_end_line = vl
@@ -2506,6 +2883,8 @@ _gfx_vec_render:
                     tab.sel_active = 0
                     st.dirty_full = 1
                     out.action = ACTION_REPAINT
+                elseif focus_changed then
+                    out.action = ACTION_REPAINT
                 end
             end
             return
@@ -2513,6 +2892,11 @@ _gfx_vec_render:
 
         if kind == (proto.POINTER_UP as u32) and button == 1 then
             tab.sel_dragging = 0
+            if st.sb_dragging ~= 0 then
+                st.sb_dragging = 0
+                st.dirty_full = 1
+                out.action = ACTION_REPAINT
+            end
             if st.chrome_press ~= CHROME_NONE then
                 local pressed: u8 = st.chrome_press
                 local inside: bool = (btn == pressed)
@@ -2828,18 +3212,28 @@ _gfx_vec_render:
                     blit.blit_set_clip(surf_dst, 0, 0, nw, st.native_h)
                 end
 
-                // Per-tab close `×`
+                // Per-tab close button (`window-close-symbolic`)
                 local tcx: i32 = tx + tw - close_w
-                local ls_tc: LabelSpec
-                ls_tc.face = font.FACE_SANS_MEDIUM as u32
-                ls_tc.ppem_q6 = ((11 * sc) + 512) >> 10
-                ls_tc.x = tcx
-                ls_tc.y = ty
-                ls_tc.w = close_w
-                ls_tc.h = th
-                if st.chrome_hover == CHROME_TAB_CLOSE + (i as u8) then ls_tc.fg = scm.hb_fg else ls_tc.fg = scm.hb_fg_dim end
-                ls_tc.align = 1
-                draw_label(surf_dst, res, &ls_tc, "x", 1)
+                local tc_fg: u32 = scm.hb_fg_dim
+                if st.chrome_hover == CHROME_TAB_CLOSE + (i as u8) then tc_fg = scm.hb_fg end
+                local tc_sz: i32 = _gfx_scale_min1(10, sc)
+                local tcib: IconBox
+                tcib.x = tcx + ((close_w - tc_sz) >> 1)
+                tcib.y = ty + ((th - tc_sz) >> 1)
+                tcib.size = tc_sz
+                tcib.tint = tc_fg
+                if not draw_icon(surf_dst, res, "window-close-symbolic", 21, &tcib) then
+                    local ls_tc: LabelSpec
+                    ls_tc.face = font.FACE_SANS_MEDIUM as u32
+                    ls_tc.ppem_q6 = ((11 * sc) + 512) >> 10
+                    ls_tc.x = tcx
+                    ls_tc.y = ty
+                    ls_tc.w = close_w
+                    ls_tc.h = th
+                    ls_tc.fg = tc_fg
+                    ls_tc.align = 1
+                    draw_label(surf_dst, res, &ls_tc, "x", 1)
+                end
 
                 i += 1
             end
@@ -2881,6 +3275,7 @@ _gfx_vec_render:
         local in_h: i32 = sh - _gfx_scale_q16(8, sc)
         local in_y: i32 = sy + _gfx_scale_q16(4, sc)
 
+        local accent500: u32 = _gfx_accent_shade(st.accent, color.SHADE_500 as u32)
         local ibox: surf.RoundedBoxSpec
         ibox.x = pad
         ibox.y = in_y
@@ -2890,16 +3285,20 @@ _gfx_vec_render:
         ibox._pad = 0
         ibox.fill_top = scm.bg
         ibox.fill_bottom = scm.bg
-        ibox.border_color = _gfx_accent_shade(st.accent, color.SHADE_500 as u32)
+        if st.search_focused ~= 0 then ibox.border_color = accent500 else ibox.border_color = scm.hb_border end
         ibox.highlight_color = 0
         _gfx_draw_bordered(surf_dst, &ibox)
 
+        local in_ppem: u32 = ((12 * sc) + 512) >> 10
+        local in_tx: i32 = pad + _gfx_scale_q16(8, sc)
+        local in_tw: i32 = in_w - _gfx_scale_q16(14, sc)
+        blit.blit_set_clip(surf_dst, in_tx, in_y, in_tx + in_tw, in_y + in_h)
         local ls_in: LabelSpec
         ls_in.face = font.FACE_SANS_REGULAR as u32
-        ls_in.ppem_q6 = ((12 * sc) + 512) >> 10
-        ls_in.x = pad + _gfx_scale_q16(8, sc)
+        ls_in.ppem_q6 = in_ppem
+        ls_in.x = in_tx
         ls_in.y = in_y
-        ls_in.w = in_w - _gfx_scale_q16(14, sc)
+        ls_in.w = in_tw
         ls_in.h = in_h
         ls_in.align = 0
         if st.search_len > 0 then
@@ -2910,16 +3309,39 @@ _gfx_vec_render:
             draw_label(surf_dst, res, &ls_in, "Find in terminal...", 19)
         end
 
-        // Match count badge
+        // Visible text caret in search field when focused
+        if st.search_focused ~= 0 and st.focused ~= 0 then
+            local caret_dx: i32 = 0
+            if st.search_len > 0 and (res.fonts as u64) ~= 0 then
+                local cdp: font.DrawParams
+                cdp.face = font.FACE_SANS_REGULAR as u32
+                cdp.ppem_q6 = in_ppem
+                cdp.x_q6 = 0
+                cdp.base_y = 0
+                cdp.fg_argb = scm.fg
+                cdp.flags = 0
+                cdp.cell_w = 0
+                cdp._pad = 0
+                local tw_q6: i32 = _gfx_measure_text(res.fonts, &cdp, &st.search_query[0], st.search_len as u64)
+                caret_dx = (tw_q6 + 63) >> 6
+            end
+            local caret_w: i32 = _gfx_scale_min1(2, sc)
+            local caret_x: i32 = in_tx + caret_dx
+            if caret_x > in_tx + in_tw - caret_w then caret_x = in_tx + in_tw - caret_w end
+            local caret_pad: i32 = _gfx_scale_min1(4, sc)
+            local caret_h: i32 = in_h - (caret_pad * 2)
+            if caret_h < 4 then caret_h = in_h end
+            blit.fill_rect(surf_dst, caret_x, in_y + caret_pad, caret_w, caret_h, accent500)
+        end
+        blit.blit_set_clip(surf_dst, 0, 0, nw, st.native_h)
+
+        // Match index/total badge ("1/4", "0/0")
         local cnt_buf: [24]u8
         local cp: u32 = 0
         if st.search_len > 0 then
-            if st.search_matches == 0 then
-                cp = append_str(&cnt_buf[0], 0, 23, "0 matches", 9)
-            else
-                cp = append_u32(&cnt_buf[0], 0, 23, st.search_matches)
-                cp = append_str(&cnt_buf[0], cp, 23, " found", 6)
-            end
+            cp = append_u32(&cnt_buf[0], 0, 23, st.search_cur_idx)
+            cp = append_str(&cnt_buf[0], cp, 23, "/", 1)
+            cp = append_u32(&cnt_buf[0], cp, 23, st.search_matches)
         end
         if cp > 0 then
             local ls_c: LabelSpec
@@ -2934,21 +3356,43 @@ _gfx_vec_render:
             draw_label(surf_dst, res, &ls_c, &cnt_buf[0], cp as u64)
         end
 
-        // Prev `<`, Next `>`, Close `x` buttons
+        // Prev / Next / Close symbolic buttons
+        local btn_w: i32 = _gfx_scale_min1(24, sc)
+        local ico_sz: i32 = _gfx_scale_min1(12, sc)
+        local ico_y: i32 = in_y + ((in_h - ico_sz) >> 1)
         local ls_b: LabelSpec
         ls_b.face = font.FACE_SANS_SEMIBOLD as u32
         ls_b.ppem_q6 = ((12 * sc) + 512) >> 10
         ls_b.y = in_y
-        ls_b.w = _gfx_scale_min1(24, sc)
+        ls_b.w = btn_w
         ls_b.h = in_h
         ls_b.fg = scm.hb_fg
         ls_b.align = 1
-        ls_b.x = _gfx_scale_q16(st.log_w - 86, sc)
-        draw_label(surf_dst, res, &ls_b, "<", 1)
-        ls_b.x = _gfx_scale_q16(st.log_w - 58, sc)
-        draw_label(surf_dst, res, &ls_b, ">", 1)
-        ls_b.x = _gfx_scale_q16(st.log_w - 30, sc)
-        draw_label(surf_dst, res, &ls_b, "x", 1)
+
+        local prev_x: i32 = _gfx_scale_q16(st.log_w - 86, sc)
+        local sb_ib: IconBox
+        sb_ib.x = prev_x + ((btn_w - ico_sz) >> 1)
+        sb_ib.y = ico_y
+        sb_ib.size = ico_sz
+        sb_ib.tint = scm.hb_fg
+        if not draw_icon(surf_dst, res, "go-previous-symbolic", 20, &sb_ib) then
+            ls_b.x = prev_x
+            draw_label(surf_dst, res, &ls_b, "<", 1)
+        end
+
+        local next_x: i32 = _gfx_scale_q16(st.log_w - 58, sc)
+        sb_ib.x = next_x + ((btn_w - ico_sz) >> 1)
+        if not draw_icon(surf_dst, res, "go-next-symbolic", 16, &sb_ib) then
+            ls_b.x = next_x
+            draw_label(surf_dst, res, &ls_b, ">", 1)
+        end
+
+        local cls_x: i32 = _gfx_scale_q16(st.log_w - 30, sc)
+        sb_ib.x = cls_x + ((btn_w - ico_sz) >> 1)
+        if not draw_icon(surf_dst, res, "window-close-symbolic", 21, &sb_ib) then
+            ls_b.x = cls_x
+            draw_label(surf_dst, res, &ls_b, "x", 1)
+        end
     end
 
     function paint_row(st: *const State, surf_dst: *blit.BlitSurface, res: *const RenderResources, scm: *const SchemeColors, row: u32)
@@ -3095,30 +3539,21 @@ _gfx_vec_render:
 
     function paint_scrollbar(st: *const State, surf_dst: *blit.BlitSurface, scm: *const SchemeColors)
         local tab: *const TabState = &st.tabs[st.active_tab]
-        if tab.sb_count == 0 and tab.scroll_offset == 0 then return end
+        local top_px: i32 = 0
+        local track_h: i32 = 0
+        local thumb_y: i32 = 0
+        local thumb_h: i32 = 0
+        if not scrollbar_geom(st, &top_px, &track_h, &thumb_y, &thumb_h) then return end
         local sc: u32 = st.scale_q16
-        local top_px: i32 = viewport_top_px(st) + _gfx_scale_q16(4, sc)
-        local track_h: i32 = st.native_h - top_px - _gfx_scale_q16(4, sc)
-        if track_h < 32 then return end
-
-        local total: u64 = (tab.sb_count + st.rows) as u64
-        local thumb_h: i32 = _gfx_div_u64((track_h as u64) * (st.rows as u64), total) as i32
-        local min_h: i32 = _gfx_scale_min1(24, sc)
-        if thumb_h < min_h then thumb_h = min_h end
-        if thumb_h > track_h then thumb_h = track_h end
-
-        local travel: i32 = track_h - thumb_h
-        local top_pos: u64 = (tab.sb_count - tab.scroll_offset) as u64
-        local thumb_y: i32 = top_px
-        if tab.sb_count > 0 then
-            thumb_y = top_px + (_gfx_div_u64((travel as u64) * top_pos, tab.sb_count as u64) as i32)
-        end
-
-        local sb_w: i32 = _gfx_scale_min1(5, sc)
+        local sb_w_pt: i32 = 5
+        if st.sb_dragging ~= 0 then sb_w_pt = 7 end
+        local sb_w: i32 = _gfx_scale_min1(sb_w_pt, sc)
         local sb_x: i32 = st.native_w - sb_w - _gfx_scale_min1(3, sc)
         local sb_col: u32 = 0x58FFFFFF
         if scm.is_light ~= 0 then sb_col = 0x48000000 end
-        if tab.scroll_offset > 0 then
+        if st.sb_dragging ~= 0 then
+            if scm.is_light ~= 0 then sb_col = 0xA8000000 else sb_col = 0xB8FFFFFF end
+        elseif tab.scroll_offset > 0 then
             if scm.is_light ~= 0 then sb_col = 0x78000000 else sb_col = 0x88FFFFFF end
         end
         local sbox: surf.RoundedBoxSpec
@@ -3145,6 +3580,17 @@ _gfx_vec_render:
         local pad: i32 = _gfx_scale_q16(CTX_PAD_PT, sc)
         local h: i32 = CTX_ITEMS * row_h + pad * 2
         local rad6: i32 = _gfx_scale_min1(6, sc)
+
+        local sh: effects.ShadowSpec
+        sh.x = x
+        sh.y = y
+        sh.width = w
+        sh.height = h
+        sh.corner_radius = rad6
+        sh.offset_y = _gfx_scale_min1(4, sc)
+        sh.spread = _gfx_scale_min1(12, sc)
+        sh.alpha = 72
+        _gfx_draw_shadow(surf_dst, &sh)
 
         local mbox: surf.RoundedBoxSpec
         mbox.x = x
@@ -3239,6 +3685,17 @@ _gfx_vec_render:
         local h: i32 = _gfx_scale_min1(MENU_H_PT, sc)
         local rad6: i32 = _gfx_scale_min1(6, sc)
         local rad4: i32 = _gfx_scale_min1(4, sc)
+
+        local sh: effects.ShadowSpec
+        sh.x = x
+        sh.y = y
+        sh.width = w
+        sh.height = h
+        sh.corner_radius = rad6
+        sh.offset_y = _gfx_scale_min1(4, sc)
+        sh.spread = _gfx_scale_min1(12, sc)
+        sh.alpha = 72
+        _gfx_draw_shadow(surf_dst, &sh)
 
         local mbox: surf.RoundedBoxSpec
         mbox.x = x
@@ -3393,23 +3850,38 @@ _gfx_vec_render:
             end
 
             if active_s then
-                local ls_chk: LabelSpec
-                ls_chk.face = font.FACE_SANS_SEMIBOLD as u32
-                ls_chk.ppem_q6 = ppem
-                ls_chk.x = x + w - _gfx_scale_q16(26, sc)
-                ls_chk.y = ry
-                ls_chk.w = _gfx_scale_min1(18, sc)
-                ls_chk.h = row_h
-                if hov then ls_chk.fg = 0xFFFFFFFF else ls_chk.fg = accent500 end
-                ls_chk.align = 1
-                draw_label(surf_dst, res, &ls_chk, "*", 1)
+                local chk_sz: i32 = _gfx_scale_min1(12, sc)
+                local chk_fg: u32 = accent500
+                if hov then chk_fg = 0xFFFFFFFF end
+                local chk_x: i32 = x + w - _gfx_scale_q16(26, sc)
+                local chk_w: i32 = _gfx_scale_min1(18, sc)
+                local chk_ib: IconBox
+                chk_ib.x = chk_x + ((chk_w - chk_sz) >> 1)
+                chk_ib.y = ry + ((row_h - chk_sz) >> 1)
+                chk_ib.size = chk_sz
+                chk_ib.tint = chk_fg
+                if not draw_icon(surf_dst, res, "object-select-symbolic", 22, &chk_ib) then
+                    local ls_chk: LabelSpec
+                    ls_chk.face = font.FACE_SANS_SEMIBOLD as u32
+                    ls_chk.ppem_q6 = ppem
+                    ls_chk.x = chk_x
+                    ls_chk.y = ry
+                    ls_chk.w = chk_w
+                    ls_chk.h = row_h
+                    ls_chk.fg = chk_fg
+                    ls_chk.align = 1
+                    draw_label(surf_dst, res, &ls_chk, "*", 1)
+                end
             end
             si += 1
         end
     end
 
     export function needs_full_repaint(st: *const State): u32
-        return st.dirty_full
+        if st.dirty_full ~= 0 or st.ctx_open ~= 0 or st.menu_open ~= 0 then
+            return 1
+        end
+        return 0
     end
 
     export function render_frame(st: *State, surf_dst: *blit.BlitSurface, res: *const RenderResources, out_damage: *proto.DamageRect): i32
@@ -3477,7 +3949,26 @@ _gfx_vec_render:
         end
 
         if dmg_cnt > 0 then
-            paint_scrollbar(st, surf_dst, &scm)
+            local tab: *const TabState = &st.tabs[st.active_tab]
+            if tab.alt_active == 0 and (tab.sb_count > 0 or tab.scroll_offset > 0) then
+                paint_scrollbar(st, surf_dst, &scm)
+                local sb_w: i32 = _gfx_scale_min1(12, st.scale_q16)
+                local sb_x: i32 = st.native_w - sb_w
+                if sb_x < 0 then sb_x = 0 end
+                local sb_y: i32 = viewport_top_px(st)
+                local sb_h: i32 = st.native_h - sb_y
+                if sb_h > 0 then
+                    if dmg_cnt < (proto.MAX_DAMAGE_RECTS as i32) then
+                        out_damage[dmg_cnt].x = sb_x as u32
+                        out_damage[dmg_cnt].y = sb_y as u32
+                        out_damage[dmg_cnt].width = (st.native_w - sb_x) as u32
+                        out_damage[dmg_cnt].height = sb_h as u32
+                        dmg_cnt += 1
+                    else
+                        overflow = true
+                    end
+                end
+            end
         end
 
         if overflow then return 0 end
