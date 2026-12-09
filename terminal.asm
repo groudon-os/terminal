@@ -67,7 +67,7 @@ struct RuntimeState, layout=c
     has_fonts:     u32                      // +0x78
     has_shell:     u32                      // +0x7C
     should_exit:   u32                      // +0x80
-    _pad0:         u32                      // +0x84
+    last_cursor:   u32                      // +0x84
 end
 assert RuntimeState.SIZE == 0x88
 assert RuntimeState.ALIGN == 8
@@ -98,17 +98,19 @@ end
 region bss, write, nobits, align=16
     rt:             reserve u8[RuntimeState.SIZE]
     render_res:     reserve u8[core.RenderResources.SIZE]
-    term_state:     reserve u8[core.State.SIZE]
-    term_cells:     reserve u8[core.MAX_CELLS * core.Cell.SIZE]
-    font_svc:       reserve u8[font.Service.SIZE]
-    font_cache:     reserve u8[FONT_CACHE_BYTES]
-    vec_scratch:    reserve u8[VEC_SCRATCH_BYTES]
-    open_req:       reserve u8[proto.OpenRequest.SIZE]
-    ev_rx_buf:      reserve u8[ipc.CHAN_MAX_MSG_BYTES]
-    port_evs:       reserve u8[16 * ipc.PortEvent.SIZE]
-    shell_rx_buf:   reserve u8[2048]
-    key_tx_buf:     reserve u8[16]
-    damage_rects:   reserve u8[proto.MAX_DAMAGE_RECTS * proto.DamageRect.SIZE]
+    term_state:      reserve u8[core.State.SIZE]
+    term_cells:      reserve u8[core.MAX_TABS * core.MAX_CELLS * core.Cell.SIZE]
+    term_scrollback: reserve u8[core.MAX_TABS * core.SCROLLBACK_CELLS * core.Cell.SIZE]
+    font_svc:        reserve u8[font.Service.SIZE]
+    font_cache:      reserve u8[FONT_CACHE_BYTES]
+    vec_scratch:     reserve u8[VEC_SCRATCH_BYTES]
+    open_req:        reserve u8[proto.OpenRequest.SIZE]
+    ev_rx_buf:       reserve u8[ipc.CHAN_MAX_MSG_BYTES]
+    port_evs:        reserve u8[16 * ipc.PortEvent.SIZE]
+    shell_rx_buf:    reserve u8[2048]
+    key_tx_buf:      reserve u8[16]
+    clip_buf:        reserve u8[1024]
+    damage_rects:    reserve u8[proto.MAX_DAMAGE_RECTS * proto.DamageRect.SIZE]
 end
 
 // ============================================================================
@@ -562,7 +564,7 @@ region text, exec, align=16
             ret
         end
 
-    // write_shell_bytes(ptr, len) — sends key bytes to HANDLE_SHELL_IO or echoes locally if offline
+    // write_shell_bytes(ptr, len) — sends bytes to HANDLE_SHELL_IO (when active tab owns shell) or echoes locally
     align 4
     write_shell_bytes:
         do
@@ -580,48 +582,149 @@ region text, exec, align=16
                 addr @t0, rt
                 t1:32 = mem32[t0 + RuntimeState.has_shell]
                 if t1:32 ~= 0 then
-                    sent = 0
-                    while sent <u slen do
-                        a0 = sc.SYS_STREAM_WRITE
-                        movi @a1, HANDLE_SHELL_IO
-                        a2 := src
-                        a2 += sent
-                        a3 := slen
-                        a3 -= sent
-                        a4 = 0
-                        a5 = 0
-                        invoke usys.u_syscall5
-                        if r1 ~= err.OK then
-                            break
+                    addr @a0, term_state
+                    invoke core.active_tab_is_shell
+                    if r0 ~= 0 then
+                        sent = 0
+                        while sent <u slen do
+                            a0 = sc.SYS_STREAM_WRITE
+                            movi @a1, HANDLE_SHELL_IO
+                            a2 := src
+                            a2 += sent
+                            a3 := slen
+                            a3 -= sent
+                            a4 = 0
+                            a5 = 0
+                            invoke usys.u_syscall5
+                            if r1 ~= err.OK then
+                                break
+                            end
+                            if r0 == 0 then
+                                break
+                            end
+                            sent += r0
                         end
-                        if r0 == 0 then
-                            break
-                        end
-                        sent += r0
+                        goto .done
                     end
-                    goto .done
                 end
 
-                // Standalone offline local echo when no shell ByteStream is attached
-                t0 = mem8[src]
-                if t0 == 0x0D then
-                    addr @a0, term_state
-                    addr @a1, str_prompt
-                    a2 = STR_PROMPT_LEN
-                    invoke core.feed_bytes
-                elseif t0 == 0x7F then
-                    addr @a0, term_state
-                    addr @a1, str_bs_echo
-                    a2 = 3
-                    invoke core.feed_bytes
-                elseif t0 >=u 0x20 then
-                    addr @a0, term_state
-                    a1 := src
-                    a2 := slen
-                    invoke core.feed_bytes
+                // Local scratch / offline echo for secondary tabs or standalone mode
+                sent = 0
+                while sent <u slen do
+                    t0 = mem8[src + sent]
+                    if t0 == 0x0D then
+                        addr @a0, term_state
+                        addr @a1, str_prompt
+                        a2 = STR_PROMPT_LEN
+                        invoke core.feed_bytes
+                    elseif t0 == 0x0A then
+                        addr @a0, term_state
+                        addr @a1, str_prompt
+                        a2 = STR_PROMPT_LEN
+                        invoke core.feed_bytes
+                    elseif t0 == 0x7F then
+                        addr @a0, term_state
+                        addr @a1, str_bs_echo
+                        a2 = 3
+                        invoke core.feed_bytes
+                    elseif t0 >=u 0x20 then
+                        addr @a0, term_state
+                        a1 := src
+                        a1 += sent
+                        a2 = 1
+                        invoke core.feed_bytes
+                    end
+                    sent += 1
                 end
                 invoke flush_frame
             .done:
+            end
+            ret
+        end
+
+    // sync_cursor() — reports cursor shape changes to Porygon via window.set_cursor
+    align 4
+    sync_cursor:
+        do
+            let a0 @ abi.arg0, a1 @ abi.arg1
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            frame save abi.lr, align 16
+                addr @a0, term_state
+                invoke core.desired_cursor
+                addr @t0, rt
+                t1:32 = mem32[t0 + RuntimeState.last_cursor]
+                if r0:32 ~= t1:32 then
+                    mem32[t0 + RuntimeState.last_cursor] = r0:32
+                    a1 := r0
+                    movi @a0, proto.HANDLE_WINDOW
+                    invoke window.set_cursor
+                end
+            end
+            ret
+        end
+
+    // dispatch_outcome(action, aux, press_serial)
+    align 4
+    dispatch_outcome:
+        do
+            let act @ abi.s0, aux_v @ abi.s1, pser @ abi.s2
+            let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2
+            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, align 16
+                act:32 := a0:32
+                aux_v:32 := a1:32
+                pser:32 := a2:32
+
+                if act:32 == core.ACTION_CLOSE then
+                    movi @a0, proto.HANDLE_WINDOW
+                    invoke window.close
+                    addr @t0, rt
+                    t1 = 1
+                    mem32[t0 + RuntimeState.should_exit] = t1:32
+                elseif act:32 == core.ACTION_TOGGLE_MAX then
+                    movi @a0, proto.HANDLE_WINDOW
+                    a1 = proto.REQUEST_TOGGLE_MAX
+                    invoke window.request_state
+                elseif act:32 == core.ACTION_BEGIN_MOVE then
+                    movi @a0, proto.HANDLE_WINDOW
+                    a1 := pser
+                    invoke window.begin_move
+                elseif act:32 == core.ACTION_BEGIN_RESIZE then
+                    movi @a0, proto.HANDLE_WINDOW
+                    a1 := pser
+                    a2 := aux_v
+                    invoke window.begin_resize
+                elseif act:32 == core.ACTION_REPAINT then
+                    invoke flush_frame
+                elseif act:32 == core.ACTION_CLIPBOARD_COPY then
+                    addr @a0, term_state
+                    addr @a1, clip_buf
+                    movi @a2, 1024
+                    invoke core.copy_selection
+                    if r0 ~= 0 then
+                        a2 := r0
+                        movi @a0, proto.HANDLE_WINDOW
+                        addr @a1, clip_buf
+                        invoke window.clipboard_set
+                    end
+                    invoke flush_frame
+                elseif act:32 == core.ACTION_CLIPBOARD_PASTE then
+                    movi @a0, proto.HANDLE_WINDOW
+                    invoke window.clipboard_get
+                elseif act:32 == core.ACTION_RECONFIG_METRICS then
+                    addr @a0, term_state
+                    addr @t0, render_res
+                    a1 = mem64[t0 + core.RenderResources.fonts]
+                    invoke core.recalc_metrics
+                    invoke flush_frame
+                elseif act:32 == core.ACTION_SEND_KEY then
+                    if aux_v ~= 0 then
+                        addr @a0, key_tx_buf
+                        a1 := aux_v
+                        invoke write_shell_bytes
+                    end
+                end
             end
             ret
         end
@@ -662,7 +765,7 @@ region text, exec, align=16
                 a2 := r0
                 addr @a0, term_state
                 addr @a1, shell_rx_buf
-                invoke core.feed_bytes
+                invoke core.feed_shell_bytes
                 goto .read_more
 
             .finish:
@@ -730,46 +833,44 @@ region text, exec, align=16
                     a1 := bufp
                     addr_stack @a3, frame.pout
                     invoke core.on_pointer
+                    invoke sync_cursor
 
                     addr_stack @t0, frame.pout
-                    t1:32 = mem32[t0 + core.PointerOutcome.action]
-                    if t1:32 == core.ACTION_CLOSE then
-                        movi @a0, proto.HANDLE_WINDOW
-                        invoke window.close
-                        addr @t0, rt
-                        t1 = 1
-                        mem32[t0 + RuntimeState.should_exit] = t1:32
-                    elseif t1:32 == core.ACTION_TOGGLE_MAX then
-                        movi @a0, proto.HANDLE_WINDOW
-                        a1 = proto.REQUEST_TOGGLE_MAX
-                        invoke window.request_state
-                    elseif t1:32 == core.ACTION_BEGIN_MOVE then
-                        movi @a0, proto.HANDLE_WINDOW
-                        a1:32 = mem32[bufp + proto.PointerEvent.press_serial]
-                        invoke window.begin_move
-                    elseif t1:32 == core.ACTION_BEGIN_RESIZE then
-                        movi @a0, proto.HANDLE_WINDOW
-                        a1:32 = mem32[bufp + proto.PointerEvent.press_serial]
-                        a2:32 = mem32[t0 + core.PointerOutcome.aux]
-                        invoke window.begin_resize
-                    elseif t1:32 == core.ACTION_REPAINT then
-                        invoke flush_frame
-                    end
+                    a0:32 = mem32[t0 + core.PointerOutcome.action]
+                    a1:32 = mem32[t0 + core.PointerOutcome.aux]
+                    a2:32 = mem32[bufp + proto.PointerEvent.press_serial]
+                    invoke dispatch_outcome
 
                 elseif kind == proto.EVENT_KEY then
                     if blen <u proto.KeyEvent.SIZE then
                         goto .done
                     end
-                    a0:32 = mem32[bufp + proto.KeyEvent.hid_code]
-                    a1:32 = mem32[bufp + proto.KeyEvent.utf32]
-                    a2:32 = mem32[bufp + proto.KeyEvent.modifiers]
-                    a3:32 = mem32[bufp + proto.KeyEvent.key_flags]
-                    addr @a4, key_tx_buf
-                    invoke core.translate_key
-                    if r0 ~= 0 then
-                        a1 := r0
-                        addr @a0, key_tx_buf
-                        invoke write_shell_bytes
+                    addr @a0, term_state
+                    a1 := bufp
+                    addr @a2, key_tx_buf
+                    addr_stack @a3, frame.pout
+                    invoke core.on_key
+
+                    addr_stack @t0, frame.pout
+                    a0:32 = mem32[t0 + core.PointerOutcome.action]
+                    a1:32 = mem32[t0 + core.PointerOutcome.aux]
+                    a2 = 0
+                    invoke dispatch_outcome
+
+                elseif kind == proto.EVENT_CLIPBOARD_DATA then
+                    if blen >u proto.Header.SIZE then
+                        t0 := blen
+                        t0 -= proto.Header.SIZE
+                        t1:32 = mem32[bufp + proto.Header.aux]
+                        if t1 <u t0 then
+                            t0 := t1
+                        end
+                        if t0 ~= 0 then
+                            a0 := bufp
+                            a0 += proto.Header.SIZE
+                            a1 := t0
+                            invoke write_shell_bytes
+                        end
                     end
 
                 elseif kind == proto.EVENT_CLOSE_REQUESTED then
@@ -794,6 +895,7 @@ region text, exec, align=16
             // 1. Initialize VT500 terminal grid & load optional shared RO font/icon VMOs
             addr @a0, term_state
             addr @a1, term_cells
+            addr @a2, term_scrollback
             invoke core.init
             invoke init_assets
 
