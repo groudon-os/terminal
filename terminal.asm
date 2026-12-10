@@ -44,7 +44,7 @@ KEY_ZOOM_TIMER      = 3
 KEY_ALT_BADGE_TIMER = 4
 NS_PER_MS           = 1000000
 FONT_CACHE_BYTES    = 262144                // >= font.MIN_CACHE_BYTES (192,512 B)
-VEC_SCRATCH_BYTES   = 131072                // 128 KiB GVEC icon rasterizer scratch
+VEC_SCRATCH_BYTES   = 524288                // 512 KiB GVEC icon rasterizer scratch (>= vec.MIN_SCRATCH_BYTES)
 
 struct RuntimeState, layout=c
     pool:          rt.SurfacePool           // +0x00 (88 B: backing VmObj, old pool, native_w/h, cursor)

@@ -3929,9 +3929,11 @@ region text
             scratch_ptr = res.scratch as u64,
             scratch_len = res.scratch_len,
             dst_x = ib.x, dst_y = ib.y, dst_width = ib.size, dst_height = ib.size,
-            tint_argb = ib.tint,
             ..0,
         }
+        if ((entry.flags as u32) & (vec.PACK_FLAG_SYMBOLIC as u32)) ~= 0 then
+            rspec.tint_argb = ib.tint
+        end
         if (entry.kind as u32) == (vec.PACK_KIND_DEFLATE as u32) then
             rspec.flags = vec.RENDER_DEFLATE as u32
         end
@@ -4003,7 +4005,7 @@ region text
 
         local btn_sz: i32 = math.scale_q16_min1(24, sc)
         local btn_y: i32 = (hh - btn_sz) >> 1
-        local icon_sz: i32 = math.scale_q16_min1(14, sc)
+        local icon_sz: i32 = math.scale_q16_min1(16, sc)
 
         // 1. Close button (Start / Left)
         local cx: i32 = math.scale_q16(8, sc)
@@ -4185,7 +4187,7 @@ region text
         end
 
         local btn_w: i32 = math.scale_q16_min1(34, sc)
-        local ico_sz: i32 = math.scale_q16_min1(14, sc)
+        local ico_sz: i32 = math.scale_q16_min1(16, sc)
 
         // 1. Flush-left `+` New Tab button (CHROME_TAB_ADD)
         if st.chrome_hover == CHROME_TAB_ADD or (st.chrome_press == CHROME_TAB_ADD and st.chrome_inside ~= 0) then
@@ -4271,14 +4273,10 @@ region text
             end
         end
 
-        // 3. Compact non-expanding tabs with raised active card & leading close `x`
+        // 3. Compact non-expanding tabs with seamless Pantheon active tab merge & leading close `x`
         local x0_pt: i32 = 0
         local tw_pt: i32 = 0
         tab_bar_geom(st, &x0_pt, &tw_pt)
-        local rad4: i32 = math.scale_q16_min1(4, sc)
-        local inset_y: i32 = math.scale_q16(3, sc)
-        local card_h: i32 = th_bar - (inset_y * 2) - border_h
-        local card_y: i32 = ty0 + inset_y
 
         local i: u32 = 0
         while i < st.tab_count do
@@ -4289,42 +4287,23 @@ region text
             local close_hov: bool = (st.chrome_hover == CHROME_TAB_CLOSE + (i as u8))
 
             if is_act then
-                local tbox: surf.RoundedBoxSpec
-                tbox.x = tx + math.scale_q16(1, sc)
-                tbox.y = card_y
-                tbox.width = tw - math.scale_q16(2, sc)
-                tbox.height = card_h
-                tbox.radius_px = rad4
-                tbox._pad = 0
-                tbox.fill_top = scm.tab_act_bg
-                tbox.fill_bottom = scm.tab_act_bg
-                tbox.border_color = scm.tab_act_bdr
-                tbox.highlight_color = 0
-                surf.draw_bordered_box(surf_dst, &tbox)
+                // Seamless merge into terminal canvas (fills full th_bar including bottom hairline)
+                blit.fill_rect(surf_dst, tx, ty0, tw, th_bar, scm.bg)
+                blit.fill_rect(surf_dst, tx, ty0, border_h, th_bar - border_h, scm.tb_border)
+                blit.fill_rect(surf_dst, tx + tw - border_h, ty0, border_h, th_bar - border_h, scm.tb_border)
             elseif is_hov then
-                local hbox: surf.RoundedBoxSpec
-                hbox.x = tx + math.scale_q16(1, sc)
-                hbox.y = card_y
-                hbox.width = tw - math.scale_q16(2, sc)
-                hbox.height = card_h
-                hbox.radius_px = rad4
-                hbox._pad = 0
-                hbox.fill_top = scm.tab_hov_bg
-                hbox.fill_bottom = scm.tab_hov_bg
-                hbox.border_color = 0
-                hbox.highlight_color = 0
-                surf.draw_rounded_box(surf_dst, &hbox)
+                blit.blend_straight_rect(surf_dst, tx, ty0, tw, th_bar - border_h, scm.tab_hov_bg)
             end
 
             // Faint vertical divider between adjacent inactive tabs
             if i + 1 < st.tab_count and (not is_act) and (i + 1 ~= st.active_tab) then
-                blit.blend_straight_rect(surf_dst, tx + tw - border_h, card_y + math.scale_q16(5, sc), border_h, card_h - math.scale_q16(10, sc), scm.tab_sep)
+                blit.blend_straight_rect(surf_dst, tx + tw - border_h, ty0 + math.scale_q16(5, sc), border_h, th_bar - border_h - math.scale_q16(10, sc), scm.tab_sep)
             end
 
             // Leading (left) close `x` button (always visible on active tab; revealed on hover for inactive)
             local close_x: i32 = tx + math.scale_q16(5, sc)
             local close_sz: i32 = math.scale_q16_min1(20, sc)
-            local close_y: i32 = card_y + ((card_h - close_sz) >> 1)
+            local close_y: i32 = ty0 + ((th_bar - close_sz) >> 1)
             if is_act or is_hov then
                 if close_hov then
                     draw_circle_btn_bg(surf_dst, close_x, close_y, close_sz, st.chrome_press == CHROME_TAB_CLOSE + (i as u8) and st.chrome_inside ~= 0, light)
@@ -4364,14 +4343,14 @@ region text
             local lbl_x: i32 = tx + math.scale_q16(28, sc)
             local lbl_w: i32 = tw - math.scale_q16(34, sc)
             if lbl_w > 8 then
-                blit.set_clip(surf_dst, lbl_x, card_y, lbl_x + lbl_w, card_y + card_h)
+                blit.set_clip(surf_dst, lbl_x, ty0, lbl_x + lbl_w, ty0 + th_bar)
                 local ls_tab: LabelSpec
                 if is_act then ls_tab.face = font.FACE_SANS_SEMIBOLD as u32 else ls_tab.face = font.FACE_SANS_REGULAR as u32 end
                 ls_tab.ppem_q6 = ((12 * sc) + 512) >> 10
                 ls_tab.x = lbl_x
-                ls_tab.y = card_y
+                ls_tab.y = ty0
                 ls_tab.w = lbl_w
-                ls_tab.h = card_h
+                ls_tab.h = th_bar
                 if is_act then ls_tab.fg = scm.hb_fg else ls_tab.fg = scm.hb_fg_dim end
                 ls_tab.align = 0
                 draw_label(surf_dst, res, &ls_tab, &lbl_buf[0], lbl_len as u64)
@@ -4679,7 +4658,7 @@ region text
             local run_start: u32 = col
             local run_bytes: u32 = 0
             local run_cells: u32 = 0
-            local run_mask: u32 = attr & (ATTR_UNDERLINE | ATTR_STRIKE | ATTR_CONCEAL)
+            local run_mask: u32 = attr & (ATTR_BOLD | ATTR_UNDERLINE | ATTR_STRIKE | ATTR_CONCEAL)
 
             while col < st.cols do
                 local cell_cur: bool = (tab.scroll_offset == 0 and tab.cursor_visible ~= 0 and row == tab.cursor_y and col == tab.cursor_x)
@@ -4716,7 +4695,7 @@ region text
                     cbg = scm.cursor
                     cfg = scm.bg
                 end
-                local cmask: u32 = cattr & (ATTR_UNDERLINE | ATTR_STRIKE | ATTR_CONCEAL)
+                local cmask: u32 = cattr & (ATTR_BOLD | ATTR_UNDERLINE | ATTR_STRIKE | ATTR_CONCEAL)
                 if col > run_start and (cfg ~= fg or cbg ~= bg or cmask ~= run_mask) then
                     break
                 end
@@ -4750,6 +4729,10 @@ region text
                 dp.cell_w = cw
                 dp._pad = 0
                 font.draw_text(res.fonts, surf_dst, &dp, &run_buf[0], run_bytes as u64)
+                if (run_mask & ATTR_BOLD) ~= 0 then
+                    dp.x_q6 = (rx + math.scale_q16_min1(1, st.scale_q16)) << 6
+                    font.draw_text(res.fonts, surf_dst, &dp, &run_buf[0], run_bytes as u64)
+                end
             end
 
             if (run_mask & ATTR_UNDERLINE) ~= 0 then
