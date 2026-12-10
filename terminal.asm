@@ -49,18 +49,21 @@ VEC_SCRATCH_BYTES   = 524288                // 512 KiB GVEC icon rasterizer scra
 struct RuntimeState, layout=c
     pool:          rt.SurfacePool           // +0x00 (88 B: backing VmObj, old pool, native_w/h, cursor)
     port_h:        u64                      // +0x58
-    fonts_va:      u64                      // +0x60
-    fonts_map_len: u64                      // +0x68
+    fonts_va:      u64                      // +0x60 prefix-stripped Slot 4 data_ptr from rt.map_ro_asset_vmo (fallback only, never unmapped)
+    fonts_map_len: u64                      // +0x68 prefix-stripped Slot 4 data_len from rt.map_ro_asset_vmo (fallback only, never unmapped)
     icons_va:      u64                      // +0x70
     icons_map_len: u64                      // +0x78
     zoom_timer_id: u64                      // +0x80
     alt_timer_id:  u64                      // +0x88
-    config_serial: u32                      // +0x90
-    has_fonts:     u32                      // +0x94
-    has_shell:     u32                      // +0x98
-    should_exit:   u32                      // +0x9C
+    config_serial:    u32                   // +0x90
+    has_fonts:        u32                   // +0x94
+    has_shell:        u32                   // +0x98
+    should_exit:      u32                   // +0x9C
+    custom_font_vmo:  u64                   // +0xA0
+    custom_font_va:   u64                   // +0xA8
+    custom_font_mlen: u64                   // +0xB0
 end
-assert RuntimeState.SIZE == 0xA0
+assert RuntimeState.SIZE == 0xB8
 assert RuntimeState.ALIGN == 8
 
 // ============================================================================
@@ -101,6 +104,7 @@ region bss, write, nobits, align=16
     vec_scratch:     reserve u8[VEC_SCRATCH_BYTES]
     open_req:        reserve u8[proto.OpenRequest.SIZE]
     ev_rx_buf:       reserve u8[ipc.CHAN_MAX_MSG_BYTES]
+    rx_handle:       reserve u64[1]
     port_evs:        reserve u8[16 * ipc.PortEvent.SIZE]
     shell_rx_buf:    reserve u8[2048]
     key_tx_buf:      reserve u8[64]
@@ -116,7 +120,7 @@ contract init_assets
     inputs    none
     outputs   none
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
-    stack_max 512
+    stack_max 1024
     stack_net 0
 end
 
@@ -193,7 +197,7 @@ contract drain_shell_stream
 end
 
 contract handle_window_event
-    inputs    abi.arg0, abi.arg1
+    inputs    abi.arg0, abi.arg1, abi.arg2
     outputs   none
     clobbers  abi.volatile_gp, abi.syscall_clobbers, flags
     stack_max 5632
@@ -738,20 +742,21 @@ region text, exec, align=16
             ret
         end
 
-    // handle_window_event(buf_ptr, blen)
+    // handle_window_event(buf_ptr, blen, rx_handle)
     align 4
     handle_window_event:
         do
-            let bufp @ abi.s0, blen @ abi.s1, kind @ abi.s2
+            let bufp @ abi.s0, blen @ abi.s1, kind @ abi.s2, rxh @ abi.s3
             let a0 @ abi.arg0, a1 @ abi.arg1, a2 @ abi.arg2, a3 @ abi.arg3, a4 @ abi.arg4, a5 @ abi.arg5
-            let r0 @ abi.ret0, t0 @ abi.t0, t1 @ abi.t1
+            let r0 @ abi.ret0, r1 @ abi.ret1, t0 @ abi.t0, t1 @ abi.t1
 
-            if a1 <u proto.Header.SIZE then
-                ret
-            end
-            frame save abi.lr, abi.s0, abi.s1, abi.s2, locals(pout: u8[core.PointerOutcome.SIZE]), align 16
+            frame save abi.lr, abi.s0, abi.s1, abi.s2, abi.s3, locals(pout: u8[core.PointerOutcome.SIZE], new_va: u64, new_mlen: u64), align 16
                 bufp := a0
                 blen := a1
+                rxh := a2
+                if blen <u proto.Header.SIZE then
+                    goto .done
+                end
                 kind = mem16[bufp + proto.Header.kind]
 
                 if kind == proto.EVENT_CONFIGURED then
@@ -854,6 +859,74 @@ region text, exec, align=16
                         end
                     end
 
+                elseif kind == proto.EVENT_FONT_CHANGED then
+                    if rxh ~= 0 then
+                        a0 := rxh
+                        movi @a1, rt.MAGIC_GFNT
+                        a2 = 48
+                        a3 = 1
+                        addr_stack @a4, frame.new_va
+                        addr_stack @a5, frame.new_mlen
+                        invoke rt.map_ro_vmo_ex
+                        if r0 ~= 0 then
+                            a2 := r1
+                            a1 := r0
+                            addr @a0, font_svc
+                            addr @a3, font_cache
+                            movi @a4, FONT_CACHE_BYTES
+                            invoke font.init
+                            if r0 == font.OK then
+                                addr @t0, rstate
+                                t1 = 1
+                                mem32[t0 + RuntimeState.has_fonts] = t1:32
+                                addr @t0, render_res
+                                addr @t1, font_svc
+                                mem64[t0 + core.RenderResources.fonts] = t1
+
+                                addr @t0, rstate
+                                a1 = mem64[t0 + RuntimeState.fonts_va]
+                                a2 = mem64[t0 + RuntimeState.fonts_map_len]
+                                if a1 ~= 0 then
+                                    if a2 ~= 0 then
+                                        addr @a0, font_svc
+                                        invoke font.set_fallback
+                                    end
+                                end
+
+                                addr @t0, rstate
+                                a0 = mem64[t0 + RuntimeState.custom_font_vmo]
+                                a1 = mem64[t0 + RuntimeState.custom_font_va]
+                                a2 = mem64[t0 + RuntimeState.custom_font_mlen]
+                                invoke rt.free_vmo
+
+                                addr @t0, rstate
+                                mem64[t0 + RuntimeState.custom_font_vmo] = rxh
+                                t1 = mem64[stack + frame.new_va]
+                                mem64[t0 + RuntimeState.custom_font_va] = t1
+                                t1 = mem64[stack + frame.new_mlen]
+                                mem64[t0 + RuntimeState.custom_font_mlen] = t1
+                                rxh = 0
+
+                                addr @a0, term_state
+                                addr @a1, font_svc
+                                invoke core.recalc_metrics
+                                invoke flush_frame
+                            else
+                                a0 := rxh
+                                a1 = mem64[stack + frame.new_va]
+                                a2 = mem64[stack + frame.new_mlen]
+                                invoke rt.free_vmo
+                                rxh = 0
+                            end
+                        else
+                            a0 := rxh
+                            a1 = 0
+                            a2 = 0
+                            invoke rt.free_vmo
+                            rxh = 0
+                        end
+                    end
+
                 elseif kind == proto.EVENT_CLOSE_REQUESTED then
                     movi @a0, proto.HANDLE_WINDOW
                     invoke window.close
@@ -862,6 +935,12 @@ region text, exec, align=16
                     mem32[t0 + RuntimeState.should_exit] = t1:32
                 end
             .done:
+                if rxh ~= 0 then
+                    a0 := rxh
+                    a1 = 0
+                    a2 = 0
+                    invoke rt.free_vmo
+                end
             end
             ret
         end
@@ -1046,7 +1125,7 @@ region text, exec, align=16
             movi @a0, proto.HANDLE_WINDOW
             addr @a1, ev_rx_buf
             movi @a2, ipc.CHAN_MAX_MSG_BYTES
-            a3 = 0
+            addr @a3, rx_handle
             invoke window.receive_event
             t0 = err.ERR_AGAIN
             if r1 == t0 then
@@ -1057,6 +1136,8 @@ region text, exec, align=16
             end
             a1 := r0
             addr @a0, ev_rx_buf
+            addr @t0, rx_handle
+            a2 = mem64[t0]
             invoke handle_window_event
             addr @t0, rstate
             t1:32 = mem32[t0 + RuntimeState.should_exit]
@@ -1082,6 +1163,12 @@ region text, exec, align=16
 
             addr @a0, rstate
             invoke rt.retire_old_pool
+
+            addr @t0, rstate
+            a0 = mem64[t0 + RuntimeState.custom_font_vmo]
+            a1 = mem64[t0 + RuntimeState.custom_font_va]
+            a2 = mem64[t0 + RuntimeState.custom_font_mlen]
+            invoke rt.free_vmo
 
             a0 = sc.SYS_PROC_EXIT
             a1 = 0
